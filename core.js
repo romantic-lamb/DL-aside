@@ -5,7 +5,7 @@
 export const manifest = {
   id: 'dl-aside',
   name: '곁방',
-  version: '0.1.1',
+  version: '0.1.2',
   author: 'romantic-lamb',
   description: 'OOC·QR 요청을 본편 채팅 밖에서 따로 돌리고 결과를 보관해요. RP 프리셋 선택, HTML 결과, 번역 지원. /aside 로 열어요.',
 };
@@ -19,6 +19,7 @@ const DEF_OPT = {
   allSets: false,   // 이 채팅에 안 켜진 QR 세트도 보기
   head: '[OOC: 롤플레이를 잠시 멈추고, 위 대화와 설정을 바탕으로 아래 요청에만 답해 주세요. 본편을 이어 쓰지 않습니다.]',
   presetByChat: {},
+  connByChat: {},   // 채팅별로 고른 연결 (없으면 채팅방 연결)
 };
 
 const TR_SYSTEM = 'You are a professional literary translator. Output only the translation, with no preface or notes. Keep every HTML tag, attribute, CSS, script and Markdown marker exactly as it is and translate only the human-readable text.';
@@ -163,7 +164,11 @@ export function activate(api) {
     if (!p) { try { p = S.presetFor(chat); } catch (e) { p = null; } }
     return p || S.preset();
   }
-  function connFor(chat) { try { return S.connFor(chat) || S.conn(); } catch (e) { return S.conn(); } }
+  function chatConn(chat) { try { return S.connFor(chat) || S.conn(); } catch (e) { return S.conn(); } }
+  function connFor(chat) {
+    const id = chat && (opt.connByChat || {})[chat.id];
+    return (id && S.get('conns', id)) || chatConn(chat);
+  }
 
   async function run(request, label, into) {
     await ready;
@@ -177,17 +182,18 @@ export function activate(api) {
     paint();
     try {
       const temp = preset.params && preset.params.temperature;
+      const conn = connFor(built.c.chat);
       const text = await api.ai.quick(built.system, built.user, {
         maxTokens: Math.max(256, Number(opt.maxTokens) || 4000), signal: ac.signal,
-        conn: connFor(built.c.chat), temp: temp == null ? undefined : temp,
+        conn, temp: temp == null ? undefined : temp,
       });
       if (!text) throw new Error('빈 응답이 왔어요.');
       let it = into;
-      if (it) { it.vers.push({ text, at: Date.now() }); it.cur = it.vers.length - 1; }
+      if (it) { it.vers.push({ text, at: Date.now(), model: (conn && conn.model) || '' }); it.cur = it.vers.length - 1; }
       else {
         it = {
           id: uid(), chatId: built.c.chat.id, chatName: chatName(built.c.chat), charName: (built.c.char && built.c.char.name) || '',
-          label: label || '', req: request, preset: preset.name, vers: [{ text, at: Date.now() }], cur: 0, fav: false, at: Date.now(),
+          label: label || '', req: request, preset: preset.name, vers: [{ text, at: Date.now(), model: (conn && conn.model) || '' }], cur: 0, fav: false, at: Date.now(),
         };
         items.unshift(it);
       }
@@ -355,6 +361,12 @@ export function activate(api) {
     const preset = presetFor(c.chat);
     const sel = el('select.dla-in', { onchange: () => { opt.presetByChat[c.chat.id] = sel.value; saveOpt(); } },
       (S.presets || []).map((p) => { const o = el('option', { value: p.id }, p.name); o.selected = p.id === preset.id; return o; }));
+    const base = chatConn(c.chat);
+    const picked = (opt.connByChat || {})[c.chat.id];
+    const connName = (x) => (x ? (x.name || x.model || '연결') + (x.name && x.model ? ` · ${x.model}` : '') : '없음');
+    const csel = el('select.dla-in', { onchange: () => { opt.connByChat = opt.connByChat || {}; if (csel.value) opt.connByChat[c.chat.id] = csel.value; else delete opt.connByChat[c.chat.id]; saveOpt(); } },
+      el('option', { value: '' }, `채팅방 연결 (${connName(base)})`),
+      (S.conns || []).map((x) => { const o = el('option', { value: x.id }, connName(x)); o.selected = x.id === picked; return o; }));
     const num = el('input.dla-in.dla-num', { type: 'number', min: '0', placeholder: '전체', value: opt.n === '' ? '' : String(opt.n), onchange: () => { opt.n = num.value === '' ? '' : Math.max(0, parseInt(num.value, 10) || 0); saveOpt(); } });
     const ta = el('textarea.dla-in.dla-ta', { rows: '4', placeholder: 'OOC 요청을 적거나 아래 QR을 눌러요', oninput: () => { draft = ta.value; } });
     ta.value = draft;
@@ -374,6 +386,7 @@ export function activate(api) {
     const it = items.find((x) => x.id === viewing && x.chatId === c.chat.id);
     return [
       el('div.dla-row', {}, el('label.dla-lab', {}, '프리셋', sel), el('label.dla-lab.dla-narrow', {}, '대화 수', num)),
+      el('label.dla-lab', {}, '연결', csel),
       sets.length ? sets : el('p.dla-hint', {}, '이 채팅에 켜진 QR이 없어요. 설정에서 “모든 QR 세트 보기”를 켤 수 있어요.'),
       ta, bar,
       it ? viewItem(it) : null,
@@ -389,7 +402,7 @@ export function activate(api) {
       `${it.cur + 1}/${it.vers.length}`,
       b('›', () => { it.cur = (it.cur + 1) % it.vers.length; saveItems(); paint(); })) : null;
     return el('section.dla-item', {},
-      el('div.dla-meta', {}, el('strong', {}, it.label || cut(it.req, 40)), el('span', {}, ` · ${it.charName || it.chatName} · ${when(ver.at)} · ${it.preset || ''}`)),
+      el('div.dla-meta', {}, el('strong', {}, it.label || cut(it.req, 40)), el('span', {}, ` · ${it.charName || it.chatName} · ${when(ver.at)} · ${[it.preset, ver.model].filter(Boolean).join(' · ')}`)),
       el('details.dla-req', {}, el('summary', {}, '요청 보기'), el('pre', {}, it.req)),
       renderText(text, it.html),
       el('div.dla-row.dla-acts', {},
