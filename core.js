@@ -1,0 +1,516 @@
+// 곁방 (DL-aside) — 본체
+// 본편 채팅을 건드리지 않고 OOC·QR 요청을 따로 돌리고, 결과를 보관해 두는 드림랜드 확장.
+// 이 파일만 설치해도 동작하고, DL-aside.js(껍데기)로 설치하면 켤 때마다 최신 본체를 받아 온다.
+
+export const manifest = {
+  id: 'dl-aside',
+  name: '곁방',
+  version: '0.1.0',
+  author: 'romantic-lamb',
+  description: 'OOC·QR 요청을 본편 채팅 밖에서 따로 돌리고 결과를 보관해요. RP 프리셋 선택, HTML 결과, 번역 지원. /aside 로 열어요.',
+};
+
+const DEF_OPT = {
+  n: 30,            // 본편 대화 개수 ('' = 전체, 0 = 넣지 않음)
+  maxTokens: 4000,
+  lore: true,       // 로어북 넣기
+  after: true,      // 프리셋의 히스토리 뒤 블록(후반 지시문) 넣기
+  quick: true,      // QR 누르면 바로 실행
+  allSets: false,   // 이 채팅에 안 켜진 QR 세트도 보기
+  head: '[OOC: 롤플레이를 잠시 멈추고, 위 대화와 설정을 바탕으로 아래 요청에만 답해 주세요. 본편을 이어 쓰지 않습니다.]',
+  presetByChat: {},
+};
+
+const TR_SYSTEM = 'You are a professional literary translator. Output only the translation, with no preface or notes. Keep every HTML tag, attribute, CSS, script and Markdown marker exactly as it is and translate only the human-readable text.';
+const TR_FALLBACK = 'Translate the text inside <text> into {{language}}. Keep the tone, forms of address and line breaks.\n\n<text>\n{{prompt}}\n</text>';
+
+export function activate(api) {
+  const S = api.data;
+  let opt = { ...DEF_OPT };
+  let items = [];
+  let ov = null, bodyEl = null, tab = 'run', viewing = null, job = null, draft = '';
+  const frames = new Map(); // contentWindow → { el, html }
+
+  const ready = (async () => {
+    opt = { ...DEF_OPT, ...((await api.store.get('opt', null)) || {}) };
+    items = (await api.store.get('items', [])) || [];
+  })();
+  const saveOpt = () => api.store.set('opt', opt);
+  const saveItems = () => api.store.set('items', items);
+
+  // ───────── 작은 도구들
+  function el(tag, attrs, ...kids) {
+    const [name, ...cls] = tag.split('.');
+    const n = document.createElement(name || 'div');
+    if (cls.length) n.className = cls.join(' ');
+    for (const [k, v] of Object.entries(attrs || {})) {
+      if (v == null || v === false) continue;
+      if (k.startsWith('on')) n.addEventListener(k.slice(2), v);
+      else if (k === 'value') n.value = v;
+      else if (k === 'checked') n.checked = !!v;
+      else n.setAttribute(k, v === true ? '' : v);
+    }
+    for (const c of kids.flat(Infinity)) if (c != null && c !== false) n.append(c);
+    return n;
+  }
+  const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+  const textOf = (m) => (m && m.swipes && m.swipes[m.sw] && m.swipes[m.sw].text) || '';
+  const when = (t) => new Date(t).toLocaleString('ko-KR', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  const cut = (s, n) => { s = String(s || '').replace(/\s+/g, ' ').trim(); return s.length > n ? s.slice(0, n) + '…' : s; };
+  const toast = (t, kind) => { try { api.toast(t, kind); } catch (e) { console.log('[곁방]', t); } };
+
+  function cur() {
+    let c = null;
+    try { c = api.chat.current(); } catch (e) { /* 채팅 밖 */ }
+    const chat = (c && c.chat) || null;
+    const msgs = (c && c.msgs) || [];
+    const chars = chat ? (chat.charIds || []).map((id) => S.get('chars', id)).filter(Boolean) : [];
+    let persona = null;
+    try { persona = chat ? S.persona(chat) : null; } catch (e) { /* 없음 */ }
+    return { chat, msgs, chars, char: chars[0] || null, persona };
+  }
+  function chatName(chat) {
+    try { if (api.chat.roomName) return api.chat.roomName(chat); } catch (e) { /* 무시 */ }
+    return (chat && chat.name) || '채팅';
+  }
+
+  // ───────── 프롬프트 조립 (선택한 RP 프리셋의 블록을 그대로 따라감)
+  function macro(text, ctx) {
+    if (!text) return '';
+    try { return api.ai.macro(text, ctx); } catch (e) {
+      return String(text).replace(/\{\{user\}\}/gi, ctx.user || '').replace(/\{\{char\}\}/gi, ctx.char || '');
+    }
+  }
+  function loreHits(c, scan) {
+    const ids = new Set([...(S.settings.activeLore || []), ...((c.chat && c.chat.loreIds) || []), ...((c.persona && c.persona.loreIds) || [])]);
+    for (const ch of c.chars) for (const id of ch.loreIds || []) ids.add(id);
+    const low = scan.toLowerCase();
+    const out = { before: [], after: [], etc: [] };
+    let budget = 16000;
+    const hit = (keys) => (keys || []).some((k) => k && low.includes(String(k).toLowerCase()));
+    for (const id of ids) {
+      const book = S.get('lore', id);
+      if (!book) continue;
+      const list = (book.entries || []).filter((e) => e.enabled !== false && e.content && (e.constant || (!e.useRegex && hit(e.keys))));
+      list.sort((a, b) => (a.order || 0) - (b.order || 0));
+      for (const e of list) {
+        if (budget - e.content.length < 0) continue;
+        budget -= e.content.length;
+        (out[e.position] || out.etc).push(e.content);
+      }
+    }
+    return out;
+  }
+  function build(request, preset) {
+    const c = cur();
+    if (!c.chat) throw new Error('채팅방을 먼저 열어 주세요.');
+    const all = c.msgs.filter((m) => !m.hidden && textOf(m).trim());
+    const n = opt.n === '' || opt.n == null ? all.length : Math.max(0, Number(opt.n) || 0);
+    const hist = n ? all.slice(-n) : [];
+    const ch = c.char || {};
+    const user = (c.persona && c.persona.name) || 'User';
+    const ctx = {
+      user, char: ch.name || '', group: c.chars.map((x) => x.name).join(', '),
+      persona: (c.persona && c.persona.description) || '', description: ch.description || '',
+      personality: ch.personality || '', scenario: ch.scenario || '', mesExamples: ch.mesExample || '',
+      input: request, chat: c.chat, vars: (c.chat && c.chat.vars) || {},
+    };
+    const mx = (t) => macro(t, ctx);
+    const scan = hist.slice(-8).map(textOf).join('\n') + '\n' + request;
+    const lore = opt.lore ? loreHits(c, scan) : { before: [], after: [], etc: [] };
+    const over = preset.params && preset.params.cardOverrides;
+    const value = (b) => {
+      switch (b.kind) {
+        case 'text': return mx(b.content);
+        case 'main': return mx(over && ch.systemPrompt ? ch.systemPrompt : b.content);
+        case 'jailbreak': return mx(over && ch.postHistory ? ch.postHistory : b.content);
+        case 'worldInfoBefore': return mx(lore.before.join('\n\n'));
+        case 'worldInfoAfter': return mx(lore.after.concat(lore.etc).join('\n\n'));
+        case 'personaDescription': return mx(ctx.persona);
+        case 'charDescription': return mx(c.chars.map((x) => x.description).filter(Boolean).join('\n\n'));
+        case 'charPersonality': return mx(ch.personality);
+        case 'scenario': return mx(ch.scenario);
+        case 'dialogueExamples': return mx(String(ch.mesExample || '').replace(/<START>/gi, '').trim());
+        case 'summary': return mx(c.chat.summary);
+        default: return '';
+      }
+    };
+    const before = [], after = [];
+    let seenHist = false, skipped = 0;
+    for (const b of preset.blocks || []) {
+      if (b.enabled === false) continue;
+      if (b.kind === 'chatHistory') { seenHist = true; continue; }
+      if (b.when) { skipped++; continue; } // 조건부 블록은 확장에서 판정할 수 없어 뺀다
+      let v = value(b);
+      if (v && b.content && b.kind !== 'text' && b.kind !== 'main' && b.kind !== 'jailbreak' && b.content.includes('{{slot}}')) v = mx(b.content).replace('{{slot}}', v);
+      if (!v || !v.trim()) continue;
+      if (b.wrapTag) v = `<${b.wrapTag}>\n${v}\n</${b.wrapTag}>`;
+      const late = seenHist || (b.depth != null && b.depth !== '');
+      (late ? after : before).push(v.trim());
+    }
+    const lines = hist.map((m) => `${m.name || (m.role === 'user' ? user : ch.name || 'Assistant')}: ${textOf(m).trim()}`);
+    const parts = [];
+    if (lines.length) parts.push(`<chat_history>\n${lines.join('\n\n')}\n</chat_history>`);
+    if (opt.after && after.length) parts.push(after.join('\n\n'));
+    parts.push(`${mx(opt.head)}\n\n<request>\n${mx(request)}\n</request>`.trim());
+    return { system: before.join('\n\n') || `You are ${ch.name || 'the character'}'s author.`, user: parts.join('\n\n'), count: hist.length, skipped, c };
+  }
+
+  // ───────── 실행
+  function presetFor(chat) {
+    const id = chat && opt.presetByChat[chat.id];
+    let p = id ? S.get('presets', id) : null;
+    if (!p) { try { p = S.presetFor(chat); } catch (e) { p = null; } }
+    return p || S.preset();
+  }
+  function connFor(chat) { try { return S.connFor(chat) || S.conn(); } catch (e) { return S.conn(); } }
+
+  async function run(request, label, into) {
+    await ready;
+    if (job) return toast('이미 돌리는 중이에요.', 'err');
+    request = String(request || '').trim();
+    if (!request) return toast('요청을 적어 주세요.', 'err');
+    let built, preset;
+    try { preset = presetFor(cur().chat); built = build(request, preset); } catch (e) { return toast(e.message, 'err'); }
+    const ac = new AbortController();
+    job = { ac, label: label || cut(request, 24) };
+    paint();
+    try {
+      const temp = preset.params && preset.params.temperature;
+      const text = await api.ai.quick(built.system, built.user, {
+        maxTokens: Math.max(256, Number(opt.maxTokens) || 4000), signal: ac.signal,
+        conn: connFor(built.c.chat), temp: temp == null ? undefined : temp,
+      });
+      if (!text) throw new Error('빈 응답이 왔어요.');
+      let it = into;
+      if (it) { it.vers.push({ text, at: Date.now() }); it.cur = it.vers.length - 1; }
+      else {
+        it = {
+          id: uid(), chatId: built.c.chat.id, chatName: chatName(built.c.chat), charName: (built.c.char && built.c.char.name) || '',
+          label: label || '', req: request, preset: preset.name, vers: [{ text, at: Date.now() }], cur: 0, fav: false, at: Date.now(),
+        };
+        items.unshift(it);
+      }
+      await saveItems();
+      viewing = it.id; draft = '';
+      if (!ov || ov.hidden) toast(`곁방: “${job.label}” 완성`, 'ok');
+    } catch (e) {
+      if (e && e.name !== 'AbortError') { console.error('[곁방]', e); toast('실패: ' + (e.message || e), 'err'); }
+    } finally { job = null; paint(); }
+  }
+
+  // ───────── 번역 (드림랜드 번역 설정·지시문·번역용 연결을 그대로 씀)
+  function fillTr(tpl, v) {
+    let t = String(tpl || '');
+    t = t.replace(/\{\{#if\s+[^}]*\}\}([\s\S]*?)\{\{\/if\}\}/g, (_, inner) => (inner.split('{{else}}')[1] || ''));
+    t = t.replace(/\{\{#each[^}]*\}\}[\s\S]*?\{\{\/each\}\}/g, '');
+    const had = /\{\{(prompt|text)\}\}/.test(t);
+    t = t.replace(/\{\{(language|korean)\}\}/g, v.language).replace(/\{\{(user)\}\}/g, v.user).replace(/\{\{(char)\}\}/g, v.char)
+      .replace(/\{\{(name|context)\}\}/g, '').replace(/\{\{chat_\d+\}\}/g, '');
+    const parts = t.split(/\{\{(?:prompt|text)\}\}/);
+    return had ? parts.join(v.text) : `${t}\n\n<text>\n${v.text}\n</text>`;
+  }
+  async function translate(it) {
+    const ver = it.vers[it.cur];
+    if (ver.tr) { ver.showTr = !ver.showTr; await saveItems(); return paint(); }
+    if (job) return toast('다른 작업이 끝난 뒤에 해 주세요.', 'err');
+    const c = cur();
+    const tc = S.settings.translate || {};
+    const list = tc.presets || [];
+    const tp = list.find((p) => p.id === tc.preset) || list[0];
+    const tpl = (tp && tp.content) || (tc.prompt ? `${tc.prompt}\n\n<text>\n{{prompt}}\n</text>` : TR_FALLBACK);
+    const prompt = fillTr(tpl, { language: tc.lang || '한국어', text: ver.text, user: (c.persona && c.persona.name) || '', char: it.charName || '' });
+    let conn = null;
+    try { conn = S.helperConn('translate', c.chat); } catch (e) { conn = null; }
+    const ac = new AbortController();
+    job = { ac, label: '번역' };
+    paint();
+    try {
+      let out = await api.ai.quick(TR_SYSTEM, prompt, {
+        maxTokens: Math.min(200000, Math.max(256, Number(tc.maxTokens) || 20000)), signal: ac.signal, conn: conn || undefined, temp: 0.3, lowThink: true,
+      });
+      if (!tp || tp.filter !== false) { // 통째로 코드 펜스에 싸여 오면 벗긴다
+        const m = out.match(/^```[\w-]*\n([\s\S]*?)\n```$/);
+        if (m && !ver.text.trim().startsWith('```')) out = m[1];
+      }
+      if (!out.trim()) throw new Error('빈 번역이 왔어요.');
+      ver.tr = out.trim(); ver.showTr = true;
+      await saveItems();
+    } catch (e) {
+      if (e && e.name !== 'AbortError') { console.error('[곁방]', e); toast('번역 실패: ' + (e.message || e), 'err'); }
+    } finally { job = null; paint(); }
+  }
+
+  // ───────── 결과 그리기 (글은 드림랜드 렌더러, HTML은 드림랜드 /frame 안에서)
+  const looksPage = (s) => /<!doctype|<html[\s>]|<body[\s>]|<head[\s>]|<script[\s>]/i.test(s) || (/<style[\s>]/i.test(s) && /<(div|section|main|table)[\s>]/i.test(s));
+  function frame(html) {
+    const f = el('iframe.dla-frame', {
+      sandbox: 'allow-scripts allow-popups allow-forms allow-modals', referrerpolicy: 'no-referrer',
+      src: new URL('/frame', location.origin).href,
+    });
+    f.addEventListener('load', () => { if (f.contentWindow) frames.set(f.contentWindow, { el: f, html }); });
+    return f;
+  }
+  function onMsg(e) {
+    const f = frames.get(e.source);
+    if (!f || !e.data || typeof e.data !== 'object') return;
+    if (!f.el.isConnected) return void frames.delete(e.source);
+    if ('dlFrameReady' in e.data) e.source.postMessage({ dlHtml: f.html, init: { script: true } }, '*');
+    else if (typeof e.data.h === 'number') f.el.style.height = Math.min(6000, Math.max(40, e.data.h)) + 'px';
+  }
+  window.addEventListener('message', onMsg);
+  function prose(text) {
+    const d = el('div.dla-prose');
+    try { d.innerHTML = api.render(text, { bubbles: false, style: 'novel' }); } catch (e) { d.textContent = text; }
+    return d;
+  }
+  function renderText(text, forceHtml) {
+    const box = el('div.dla-out');
+    if (forceHtml) { box.append(frame(text.replace(/^```[\w-]*\n|\n```\s*$/g, ''))); return box; }
+    let last = 0, any = false;
+    const re = /```([\w-]*)\n([\s\S]*?)```/g;
+    for (let m; (m = re.exec(text));) {
+      if (!(/^(html|xml|)$/i.test(m[1]) && looksPage(m[2]))) continue;
+      const pre = text.slice(last, m.index).trim();
+      if (pre) box.append(prose(pre));
+      box.append(frame(m[2]));
+      last = m.index + m[0].length; any = true;
+    }
+    if (!any && looksPage(text)) { box.append(frame(text)); return box; }
+    const rest = text.slice(last).trim();
+    if (rest) box.append(prose(rest));
+    return box;
+  }
+
+  // ───────── QR 읽기 (드림랜드 QR 저장소: settings.qr.sets)
+  function qrSets(chat) {
+    const q = S.settings.qr || {};
+    let sets = Array.isArray(q.sets) ? q.sets.slice() : [];
+    if (!q.migrated && Array.isArray(S.settings.quick) && S.settings.quick.length) {
+      sets.push({ id: 'legacy', name: 'QR', scope: 'global', on: true, items: S.settings.quick.map((x, i) => ({ id: 'q' + i, label: x.label, text: x.text, kind: 'send' })) });
+    }
+    if (!opt.allSets) {
+      const off = (chat && chat.qrOff) || [];
+      sets = sets.filter((s) => s.on !== false && !off.includes(s.id) && !off.includes(s.name) && (
+        s.scope === 'char' ? (s.charIds || []).some((id) => ((chat && chat.charIds) || []).includes(id))
+          : s.scope === 'chat' ? (s.chatIds || []).includes(chat && chat.id) : true));
+    }
+    return sets.map((s) => ({ name: s.name, items: (s.items || []).filter((i) => !i.hidden && i.text) })).filter((s) => s.items.length);
+  }
+  function qrText(item) {
+    const t = String(item.text || '').trim();
+    if (item.kind !== 'script' && !t.startsWith('/')) return { text: t, ok: true };
+    const m = t.match(/^\/(?:send|setinput|sys|gen|genraw|echo)\s+([\s\S]+)$/i);
+    if (m && !/\|\s*\//.test(m[1])) return { text: m[1].trim().replace(/^"([\s\S]*)"$/, '$1'), ok: true };
+    return { text: t, ok: false }; // 여러 명령이 이어진 스크립트는 그대로 돌릴 수 없다
+  }
+
+  // ───────── 화면
+  function open(next) {
+    if (next) tab = next;
+    if (!ov) {
+      bodyEl = el('div.dla-body');
+      ov = el('div.dla-ov', { onclick: (e) => { if (e.target === ov) close(); } }, el('div.dla-win', {}, bodyEl));
+      document.body.append(ov);
+    }
+    const cs = getComputedStyle(document.body);
+    const bg = cs.backgroundColor;
+    ov.style.setProperty('--dla-bg', !bg || /rgba?\(0, 0, 0, 0\)|transparent/.test(bg) ? '#fff' : bg);
+    ov.style.setProperty('--dla-fg', cs.color || '#222');
+    ov.hidden = false;
+    ready.then(paint);
+  }
+  function close() { if (ov) ov.hidden = true; }
+  const onKey = (e) => { if (e.key === 'Escape' && ov && !ov.hidden) close(); };
+  window.addEventListener('keydown', onKey);
+
+  function paint() {
+    if (!ov || ov.hidden || !bodyEl) return;
+    const keep = bodyEl.querySelector('.dla-scroll');
+    const top = keep ? keep.scrollTop : 0;
+    const tabBtn = (id, label) => el('button.dla-tab' + (tab === id ? '.on' : ''), { type: 'button', onclick: () => { tab = id; if (id !== 'run') viewing = tab === 'box' ? viewing : null; paint(); } }, label);
+    const head = el('div.dla-head', {},
+      el('strong.dla-title', {}, '곁방'),
+      el('div.dla-tabs', {}, tabBtn('run', '돌리기'), tabBtn('box', `보관함 ${items.length || ''}`), tabBtn('opt', '설정')),
+      el('button.dla-x', { type: 'button', title: '닫기', 'aria-label': '닫기', onclick: close }, '✕'));
+    const scroll = el('div.dla-scroll', {}, tab === 'run' ? viewRun() : tab === 'box' ? viewBox() : viewOpt());
+    bodyEl.replaceChildren(head, scroll);
+    scroll.scrollTop = top;
+  }
+
+  function viewRun() {
+    const c = cur();
+    if (!c.chat) return el('p.dla-empty', {}, '채팅방을 연 뒤에 곁방을 열어 주세요. 보관함은 지금도 볼 수 있어요.');
+    const preset = presetFor(c.chat);
+    const sel = el('select.dla-in', { onchange: () => { opt.presetByChat[c.chat.id] = sel.value; saveOpt(); } },
+      (S.presets || []).map((p) => { const o = el('option', { value: p.id }, p.name); o.selected = p.id === preset.id; return o; }));
+    const num = el('input.dla-in.dla-num', { type: 'number', min: '0', placeholder: '전체', value: opt.n === '' ? '' : String(opt.n), onchange: () => { opt.n = num.value === '' ? '' : Math.max(0, parseInt(num.value, 10) || 0); saveOpt(); } });
+    const ta = el('textarea.dla-in.dla-ta', { rows: '4', placeholder: 'OOC 요청을 적거나 아래 QR을 눌러요', oninput: () => { draft = ta.value; } });
+    ta.value = draft;
+    const go = (text, label) => run(text, label);
+    const sets = qrSets(c.chat).map((s) => el('div.dla-set', {}, el('div.dla-setname', {}, s.name),
+      el('div.dla-chips', {}, s.items.map((i) => el('button.dla-chip', {
+        type: 'button', title: cut(i.text, 200), onclick: () => {
+          const q = qrText(i);
+          if (q.ok && opt.quick) return go(q.text, i.label || cut(q.text, 20));
+          draft = ta.value = q.text;
+          if (!q.ok) toast('스크립트형 QR이라 입력칸에 넣었어요. 요청 문장만 남기고 돌려 주세요.');
+        },
+      }, i.label || cut(i.text, 14))))));
+    const bar = job
+      ? el('div.dla-row', {}, el('span.dla-spin', {}, `“${job.label}” 쓰는 중…`), el('button.dla-btn', { type: 'button', onclick: () => job && job.ac.abort() }, '중단'))
+      : el('div.dla-row', {}, el('button.dla-btn.dla-main', { type: 'button', onclick: () => go(ta.value, '') }, '돌리기'));
+    const it = items.find((x) => x.id === viewing && x.chatId === c.chat.id);
+    return [
+      el('div.dla-row', {}, el('label.dla-lab', {}, '프리셋', sel), el('label.dla-lab.dla-narrow', {}, '대화 수', num)),
+      sets.length ? sets : el('p.dla-hint', {}, '이 채팅에 켜진 QR이 없어요. 설정에서 “모든 QR 세트 보기”를 켤 수 있어요.'),
+      ta, bar,
+      it ? viewItem(it) : null,
+    ];
+  }
+
+  function viewItem(it) {
+    const ver = it.vers[it.cur] || it.vers[0];
+    const text = ver.showTr && ver.tr ? ver.tr : ver.text;
+    const b = (label, fn, cls) => el('button.dla-btn' + (cls || ''), { type: 'button', onclick: fn }, label);
+    const nav = it.vers.length > 1 ? el('span.dla-nav', {},
+      b('‹', () => { it.cur = (it.cur - 1 + it.vers.length) % it.vers.length; saveItems(); paint(); }),
+      `${it.cur + 1}/${it.vers.length}`,
+      b('›', () => { it.cur = (it.cur + 1) % it.vers.length; saveItems(); paint(); })) : null;
+    return el('section.dla-item', {},
+      el('div.dla-meta', {}, el('strong', {}, it.label || cut(it.req, 40)), el('span', {}, ` · ${it.charName || it.chatName} · ${when(ver.at)} · ${it.preset || ''}`)),
+      el('details.dla-req', {}, el('summary', {}, '요청 보기'), el('pre', {}, it.req)),
+      renderText(text, it.html),
+      el('div.dla-row.dla-acts', {},
+        nav,
+        b('다시 돌리기', () => { if (cur().chat && cur().chat.id === it.chatId) run(it.req, it.label, it); else toast('이 결과를 만든 채팅방에서만 다시 돌릴 수 있어요.', 'err'); }),
+        b(ver.tr ? (ver.showTr ? '원문' : '번역') : '번역', () => translate(it)),
+        ver.tr ? b('재번역', () => { delete ver.tr; translate(it); }) : null,
+        b(it.html ? '글로 보기' : 'HTML로 보기', () => { it.html = !it.html; saveItems(); paint(); }),
+        b('복사', async () => { try { await navigator.clipboard.writeText(text); toast('복사했어요.', 'ok'); } catch (e) { toast('복사하지 못했어요.', 'err'); } }),
+        b(it.fav ? '★' : '☆', () => { it.fav = !it.fav; saveItems(); paint(); }),
+        b('이름', () => { const v = window.prompt('보관함에 보일 이름', it.label || ''); if (v != null) { it.label = v.trim(); saveItems(); paint(); } }),
+        b('지우기', () => {
+          const one = it.vers.length > 1;
+          if (!window.confirm(one ? '지금 보는 버전만 지울까요?' : '이 결과를 지울까요?')) return;
+          if (one) { it.vers.splice(it.cur, 1); it.cur = Math.max(0, it.cur - 1); } else { items = items.filter((x) => x !== it); viewing = null; }
+          saveItems(); paint();
+        })));
+  }
+
+  let boxAll = false, boxFav = false;
+  function viewBox() {
+    const c = cur();
+    const it = items.find((x) => x.id === viewing);
+    if (it) return [el('button.dla-btn', { type: 'button', onclick: () => { viewing = null; paint(); } }, '‹ 목록'), viewItem(it)];
+    const chk = (label, on, fn) => el('label.dla-chk', {}, el('input', { type: 'checkbox', checked: on, onchange: fn }), label);
+    const list = items.filter((x) => (boxAll || !c.chat || x.chatId === c.chat.id) && (!boxFav || x.fav));
+    return [
+      el('div.dla-row', {},
+        c.chat ? chk('모든 채팅', boxAll, (e) => { boxAll = e.target.checked; paint(); }) : null,
+        chk('즐겨찾기만', boxFav, (e) => { boxFav = e.target.checked; paint(); })),
+      list.length ? el('div.dla-list', {}, list.map((x) => el('button.dla-card', { type: 'button', onclick: () => { viewing = x.id; paint(); } },
+        el('div.dla-meta', {}, el('strong', {}, (x.fav ? '★ ' : '') + (x.label || cut(x.req, 40))), el('span', {}, ` · ${x.charName || x.chatName} · ${when(x.at)}`)),
+        el('div.dla-peek', {}, cut((x.vers[x.cur] || x.vers[0]).text.replace(/<[^>]+>/g, ' '), 110)))))
+        : el('p.dla-empty', {}, '아직 보관된 결과가 없어요.'),
+    ];
+  }
+
+  function viewOpt() {
+    const chk = (key, label, hint) => el('label.dla-chk.dla-block', {}, el('input', { type: 'checkbox', checked: opt[key], onchange: (e) => { opt[key] = e.target.checked; saveOpt(); } }), el('span', {}, label, hint ? el('small', {}, hint) : null));
+    const mt = el('input.dla-in.dla-num', { type: 'number', min: '256', value: String(opt.maxTokens), onchange: () => { opt.maxTokens = Math.max(256, parseInt(mt.value, 10) || 4000); saveOpt(); } });
+    const head = el('textarea.dla-in.dla-ta', { rows: '3', onchange: () => { opt.head = head.value; saveOpt(); } });
+    head.value = opt.head;
+    return [
+      chk('quick', 'QR을 누르면 바로 돌리기', '끄면 입력칸에만 넣어요.'),
+      chk('allSets', '모든 QR 세트 보기', '이 채팅에 켜지지 않은 세트도 보여요.'),
+      chk('lore', '로어북 넣기', '항상 켜진 항목과 키워드가 걸린 항목만 넣어요.'),
+      chk('after', '프리셋의 히스토리 뒤 블록 넣기', '후반 지시문 때문에 본편처럼 이어 쓰면 꺼 보세요.'),
+      el('label.dla-lab', {}, '최대 응답 토큰', mt),
+      el('label.dla-lab', {}, '요청 앞머리', head),
+      el('p.dla-hint', {}, '번역은 드림랜드 번역 설정(언어·지시문·번역용 연결)을 그대로 써요. 프리셋의 조건부 블록은 넣지 못하고, 온도 말고 다른 샘플링 값은 지금 켜진 프리셋 값을 따라요.'),
+      el('div.dla-row', {},
+        el('button.dla-btn', { type: 'button', onclick: () => {
+          const a = el('a', { href: URL.createObjectURL(new Blob([JSON.stringify(items, null, 2)], { type: 'application/json' })), download: 'dl-aside-backup.json' });
+          a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+        } }, '보관함 내보내기'),
+        el('span.dla-hint', {}, `v${manifest.version}`)),
+    ];
+  }
+
+  // ───────── 드림랜드에 등록
+  api.style(`
+.dla-ov{position:fixed;inset:0;z-index:9000;background:rgba(0,0,0,.35);display:flex;align-items:stretch;justify-content:center}
+.dla-ov[hidden]{display:none}
+.dla-win{background:var(--dla-bg);color:var(--dla-fg);width:100%;display:flex;flex-direction:column;min-height:0;--dla-line:color-mix(in srgb,var(--dla-fg) 18%,transparent);--dla-soft:color-mix(in srgb,var(--dla-fg) 7%,transparent)}
+.dla-body{display:flex;flex-direction:column;min-height:0;flex:1}
+.dla-head{display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid var(--dla-line);padding-top:max(10px,env(safe-area-inset-top))}
+.dla-title{font-size:15px}
+.dla-tabs{display:flex;gap:4px;flex:1;justify-content:center}
+.dla-tab,.dla-btn,.dla-chip,.dla-x,.dla-card{font:inherit;color:inherit;background:none;border:1px solid var(--dla-line);border-radius:8px;cursor:pointer}
+.dla-tab{padding:6px 12px;border-color:transparent}
+.dla-tab.on{background:var(--dla-soft);border-color:var(--dla-line);font-weight:600}
+.dla-x{width:34px;height:34px;border-color:transparent}
+.dla-scroll{flex:1;overflow:auto;padding:12px;display:flex;flex-direction:column;gap:10px;padding-bottom:max(12px,env(safe-area-inset-bottom));-webkit-overflow-scrolling:touch}
+.dla-row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.dla-lab{display:flex;flex-direction:column;gap:4px;font-size:12px;flex:1;min-width:0}
+.dla-narrow{flex:0 0 84px}
+.dla-in{font:inherit;font-size:15px;color:inherit;background:var(--dla-soft);border:1px solid var(--dla-line);border-radius:8px;padding:8px;width:100%;box-sizing:border-box;min-width:0}
+.dla-in option{color:#222;background:#fff}
+.dla-ta{resize:vertical;line-height:1.5}
+.dla-setname{font-size:12px;opacity:.65;margin-bottom:4px}
+.dla-chips{display:flex;gap:6px;flex-wrap:wrap}
+.dla-chip{padding:6px 10px;font-size:13px;background:var(--dla-soft)}
+.dla-btn{padding:7px 12px;font-size:13px}
+.dla-main{background:var(--dla-fg);color:var(--dla-bg);border-color:var(--dla-fg);font-weight:600;padding:9px 20px}
+.dla-spin{font-size:13px;opacity:.75;flex:1}
+.dla-item{border-top:1px solid var(--dla-line);padding-top:10px;display:flex;flex-direction:column;gap:8px}
+.dla-meta{font-size:13px;text-align:left}
+.dla-meta span{opacity:.6;font-size:12px}
+.dla-req summary{font-size:12px;opacity:.65;cursor:pointer}
+.dla-req pre{white-space:pre-wrap;font:inherit;font-size:13px;background:var(--dla-soft);padding:8px;border-radius:8px;margin:6px 0 0}
+.dla-out{display:flex;flex-direction:column;gap:8px}
+.dla-prose{line-height:1.7;overflow-wrap:anywhere}
+.dla-prose img{max-width:100%}
+.dla-frame{width:100%;height:320px;border:1px solid var(--dla-line);border-radius:8px;background:#fff}
+.dla-acts .dla-btn{padding:6px 9px}
+.dla-nav{display:inline-flex;align-items:center;gap:4px;font-size:12px}
+.dla-list{display:flex;flex-direction:column;gap:6px}
+.dla-card{padding:10px;text-align:left;display:block;width:100%}
+.dla-peek{font-size:13px;opacity:.7;margin-top:4px;text-align:left}
+.dla-chk{display:inline-flex;gap:6px;align-items:center;font-size:13px}
+.dla-block{display:flex;align-items:flex-start}
+.dla-block small{display:block;opacity:.6}
+.dla-hint,.dla-empty{font-size:12px;opacity:.65;margin:0;line-height:1.6}
+.dla-empty{padding:24px 0;text-align:center;font-size:13px}
+.dla-panel{display:flex;flex-direction:column;gap:6px;padding:8px}
+@media (min-width:900px){.dla-ov{align-items:center}.dla-win{width:min(760px,92vw);height:min(86vh,900px);border-radius:14px;overflow:hidden;box-shadow:0 12px 40px rgba(0,0,0,.3)}}
+`);
+
+  api.command('aside', { help: '곁방 열기. 뒤에 요청을 적으면 바로 돌려요. 예: /aside 지금 속마음 알려줘', run: (arg) => { open('run'); if (arg && String(arg).trim()) run(arg, ''); } });
+  try { api.composerAction({ id: 'dl-aside-open', label: '곁방', icon: 'panel', run: () => open('run') }); } catch (e) { console.warn('[곁방] 입력창 버튼 등록 실패', e); }
+  try {
+    api.panel({
+      title: '곁방', icon: 'panel',
+      render: (chat) => {
+        const root = el('div.dla-panel', {}, el('button.dla-btn.dla-main', { type: 'button', onclick: () => open('run') }, '곁방 열기'));
+        ready.then(() => {
+          for (const x of items.filter((i) => chat && i.chatId === chat.id).slice(0, 8)) {
+            root.append(el('button.dla-card', { type: 'button', onclick: () => { viewing = x.id; open('box'); } }, el('div.dla-meta', {}, el('strong', {}, (x.fav ? '★ ' : '') + (x.label || cut(x.req, 30))), el('span', {}, ` · ${when(x.at)}`))));
+          }
+        });
+        return root;
+      },
+    });
+  } catch (e) { console.warn('[곁방] 패널 등록 실패', e); }
+  try { api.on('chat:open', () => { viewing = tab === 'run' ? null : viewing; paint(); }); } catch (e) { /* 무시 */ }
+
+  return () => {
+    window.removeEventListener('message', onMsg);
+    window.removeEventListener('keydown', onKey);
+    if (job) job.ac.abort();
+    if (ov) ov.remove();
+    ov = bodyEl = null;
+    frames.clear();
+  };
+}
