@@ -5,7 +5,7 @@
 export const manifest = {
   id: 'dl-aside',
   name: '곁방',
-  version: '0.1.3',
+  version: '0.2.0',
   author: 'romantic-lamb',
   description: 'OOC·QR 요청을 본편 채팅 밖에서 따로 돌리고 결과를 보관해요. RP 프리셋 선택, HTML 결과, 번역 지원. /aside 로 열어요.',
 };
@@ -20,7 +20,8 @@ const DEF_OPT = {
   head: '[OOC: 롤플레이를 잠시 멈추고, 위 대화와 설정을 바탕으로 아래 요청에만 답해 주세요. 본편을 이어 쓰지 않습니다.]',
   presetByChat: {},
   connByChat: {},
-  lang: '',         // 출력 언어 ('' = 지정 안 함)   // 채팅별로 고른 연결 (없으면 채팅방 연결)
+  lang: '',         // 출력 언어 ('' = 지정 안 함)
+  look: 'auto',     // 색: auto | paper | night   // 채팅별로 고른 연결 (없으면 채팅방 연결)
 };
 
 const TR_SYSTEM = 'You are a professional literary translator. Output only the translation, with no preface or notes. Keep every HTML tag, attribute, CSS, script and Markdown marker exactly as it is and translate only the human-readable text.';
@@ -322,23 +323,30 @@ export function activate(api) {
       ov = el('div.dla-ov', { onclick: (e) => { if (e.target === ov) close(); } }, el('div.dla-win', {}, bodyEl));
       document.body.append(ov);
     }
-    // 테마 색 따라가기: 실제로 칠해진 배경을 찾고, 글자색이 배경과 안 구분되면 명암으로 직접 고른다
-    const rgb = (v) => { const m = String(v || '').match(/[\d.]+/g); return m && m.length >= 3 ? m.map(Number) : null; };
-    const lum = (c) => (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]) / 255;
-    let bg = null;
-    const first = document.body.firstElementChild;
-    for (const n of [document.querySelector('.msgs'), document.querySelector('main'), first && first !== ov ? first : null, document.body, document.documentElement]) {
-      if (!n) continue;
-      const c = rgb(getComputedStyle(n).backgroundColor);
-      if (c && (c.length < 4 || c[3] > 0.5)) { bg = c; break; }
-    }
-    if (!bg) bg = matchMedia('(prefers-color-scheme: dark)').matches ? [24, 24, 27] : [255, 255, 255];
-    let fg = rgb(getComputedStyle(document.body).color);
-    if (!fg || (fg.length > 3 && fg[3] < 0.8) || Math.abs(lum(fg) - lum(bg)) < 0.45) fg = lum(bg) > 0.5 ? [34, 34, 38] : [238, 238, 240];
-    ov.style.setProperty('--dla-bg', `rgb(${bg.slice(0, 3).join(',')})`);
-    ov.style.setProperty('--dla-fg', `rgb(${fg.slice(0, 3).join(',')})`);
+    applyLook();
     ov.hidden = false;
     ready.then(paint);
+  }
+  function lookMode() {
+    let mode = opt.look;
+    if (mode !== 'paper' && mode !== 'night') { // 자동: 드림랜드에 실제로 칠해진 배경의 명암을 본다
+      const rgb = (v) => { const m = String(v || '').match(/[\d.]+/g); return m && m.length >= 3 ? m.map(Number) : null; };
+      let bg = null;
+      const first = document.body.firstElementChild;
+      for (const n of [document.querySelector('.msgs'), document.querySelector('main'), first && first !== ov ? first : null, document.body, document.documentElement]) {
+        if (!n) continue;
+        const c = rgb(getComputedStyle(n).backgroundColor);
+        if (c && (c.length < 4 || c[3] > 0.5)) { bg = c; break; }
+      }
+      const dark = bg ? (0.2126 * bg[0] + 0.7152 * bg[1] + 0.0722 * bg[2]) / 255 < 0.45 : matchMedia('(prefers-color-scheme: dark)').matches;
+      mode = dark ? 'night' : 'paper';
+    }
+    return mode;
+  }
+  function applyLook() {
+    if (!ov) return;
+    ov.dataset.look = lookMode();
+    ov.style.setProperty('--dla-font', getComputedStyle(document.body).fontFamily || 'sans-serif'); // 입력칸은 드림랜드 글꼴 그대로
   }
   function close() { if (ov) ov.hidden = true; }
   const onKey = (e) => { if (e.key === 'Escape' && ov && !ov.hidden) close(); };
@@ -350,7 +358,7 @@ export function activate(api) {
     const top = keep ? keep.scrollTop : 0;
     const tabBtn = (id, label) => el('button.dla-tab' + (tab === id ? '.on' : ''), { type: 'button', onclick: () => { tab = id; if (id !== 'run') viewing = tab === 'box' ? viewing : null; paint(); } }, label);
     const head = el('div.dla-head', {},
-      el('strong.dla-title', {}, '곁방'),
+      el('strong.dla-title', {}, '곁방', el('small', {}, 'ASIDE')),
       el('div.dla-tabs', {}, tabBtn('run', '돌리기'), tabBtn('box', `보관함 ${items.length || ''}`), tabBtn('opt', '설정')),
       el('button.dla-x', { type: 'button', title: '닫기', 'aria-label': '닫기', onclick: close }, '✕'));
     const scroll = el('div.dla-scroll', {}, tab === 'run' ? viewRun() : tab === 'box' ? viewBox() : viewOpt());
@@ -371,7 +379,7 @@ export function activate(api) {
       el('option', { value: '' }, `채팅방 연결 (${connName(base)})`),
       (S.conns || []).map((x) => { const o = el('option', { value: x.id }, connName(x)); o.selected = x.id === picked; return o; }));
     const num = el('input.dla-in.dla-num', { type: 'number', min: '0', placeholder: '전체', value: opt.n === '' ? '' : String(opt.n), onchange: () => { opt.n = num.value === '' ? '' : Math.max(0, parseInt(num.value, 10) || 0); saveOpt(); } });
-    const ta = el('textarea.dla-in.dla-ta', { rows: '4', placeholder: 'OOC 요청을 적거나 아래 QR을 눌러요', oninput: () => { draft = ta.value; } });
+    const ta = el('textarea.dla-in.dla-ta', { rows: '4', placeholder: 'OOC 요청을 적거나 위의 QR을 눌러요', oninput: () => { draft = ta.value; } });
     ta.value = draft;
     const go = (text, label) => run(text, label);
     const sets = qrSets(c.chat).map((s) => el('div.dla-set', {}, el('div.dla-setname', {}, s.name),
@@ -388,12 +396,18 @@ export function activate(api) {
       ? statusBar()
       : el('div.dla-row', {}, el('button.dla-btn.dla-main', { type: 'button', disabled: !!job, onclick: () => go(ta.value, '') }, '돌리기'));
     return [
-      el('div.dla-row', {}, el('label.dla-lab', {}, '프리셋', sel), el('label.dla-lab.dla-narrow', {}, '대화 수', num)),
-      el('label.dla-lab', {}, '연결', csel),
-      sets.length ? sets : el('p.dla-hint', {}, '이 채팅에 켜진 QR이 없어요. 설정에서 “모든 QR 세트 보기”를 켤 수 있어요.'),
-      ta, bar,
+      box('무엇으로 돌릴까',
+        el('div.dla-row', {}, el('label.dla-lab', {}, '프리셋', sel), el('label.dla-lab.dla-narrow', {}, '대화 수', num)),
+        el('label.dla-lab', {}, '연결', csel)),
+      box('QR', sets.length ? sets : el('p.dla-hint', {}, '이 채팅에 켜진 QR이 없어요. 설정에서 “모든 QR 세트 보기”를 켤 수 있어요.')),
+      box('요청', ta, bar),
       it ? viewItem(it) : null,
     ];
+  }
+
+  // 제목 막대가 달린 작은 창 모양 상자
+  function box(title, ...kids) {
+    return el('section.dla-box', {}, el('div.dla-bar', {}, el('span', {}, title), el('span.dla-glyph', { 'aria-hidden': 'true' }, '✥')), el('div.dla-pad', {}, kids));
   }
 
   const jobText = () => (job.kind === 'tr' ? '번역 중…' : `“${job.label}” 쓰는 중…`);
@@ -410,8 +424,8 @@ export function activate(api) {
       b('‹', () => { it.cur = (it.cur - 1 + it.vers.length) % it.vers.length; saveItems(); paint(); }),
       `${it.cur + 1}/${it.vers.length}`,
       b('›', () => { it.cur = (it.cur + 1) % it.vers.length; saveItems(); paint(); })) : null;
-    return el('section.dla-item', {},
-      el('div.dla-meta', {}, el('strong', {}, it.label || cut(it.req, 40)), el('span', {}, ` · ${it.charName || it.chatName} · ${when(ver.at)} · ${[it.preset, ver.model].filter(Boolean).join(' · ')}`)),
+    return box(it.label || cut(it.req, 28),
+      el('div.dla-meta', {}, el('span', {}, [it.charName || it.chatName, when(ver.at), it.preset, ver.model].filter(Boolean).join(' · '))),
       el('details.dla-req', {}, el('summary', {}, '요청 보기'), el('pre', {}, it.req)),
       renderText(text, it.html),
       mine ? statusBar() : null,
@@ -456,77 +470,97 @@ export function activate(api) {
     const lang = el('input.dla-in', { type: 'text', list: 'dla-langs', placeholder: '지정 안 함', value: opt.lang || '', onchange: () => { opt.lang = lang.value.trim(); saveOpt(); } });
     const head = el('textarea.dla-in.dla-ta', { rows: '3', onchange: () => { opt.head = head.value; saveOpt(); } });
     head.value = opt.head;
+    const look = el('select.dla-in', { onchange: () => { opt.look = look.value; saveOpt(); applyLook(); } },
+      [['auto', '자동 (드림랜드 밝기에 맞춤)'], ['paper', '모눈종이'], ['night', '밤']].map(([v, t]) => { const o = el('option', { value: v }, t); o.selected = (opt.look || 'auto') === v; return o; }));
     return [
-      chk('quick', 'QR을 누르면 바로 돌리기', '끄면 입력칸에만 넣어요.'),
-      chk('allSets', '모든 QR 세트 보기', '이 채팅에 켜지지 않은 세트도 보여요.'),
-      chk('lore', '로어북 넣기', '항상 켜진 항목과 키워드가 걸린 항목만 넣어요.'),
-      chk('after', '프리셋의 히스토리 뒤 블록 넣기', '후반 지시문 때문에 본편처럼 이어 쓰면 꺼 보세요.'),
-      el('label.dla-lab', {}, '출력 언어', lang, el('datalist', { id: 'dla-langs' }, ['한국어', 'English', '日本語', '中文'].map((v) => el('option', { value: v })))),
-      el('p.dla-hint', {}, '비워 두면 언어를 따로 지시하지 않아요. 목록에 없는 언어는 직접 적어도 돼요.'),
-      el('label.dla-lab', {}, '최대 응답 토큰', mt),
-      el('label.dla-lab', {}, '요청 앞머리', head),
-      el('p.dla-hint', {}, '번역은 드림랜드 번역 설정(언어·지시문·번역용 연결)을 그대로 써요. 프리셋의 조건부 블록은 넣지 못하고, 온도 말고 다른 샘플링 값은 지금 켜진 프리셋 값을 따라요.'),
-      el('div.dla-row', {},
-        el('button.dla-btn', { type: 'button', onclick: () => {
-          const a = el('a', { href: URL.createObjectURL(new Blob([JSON.stringify(items, null, 2)], { type: 'application/json' })), download: 'dl-aside-backup.json' });
-          a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 2000);
-        } }, '보관함 내보내기'),
-        el('span.dla-hint', {}, `v${manifest.version}`)),
+      box('QR',
+        chk('quick', 'QR을 누르면 바로 돌리기', '끄면 입력칸에만 넣어요.'),
+        chk('allSets', '모든 QR 세트 보기', '이 채팅에 켜지지 않은 세트도 보여요.')),
+      box('프롬프트',
+        chk('lore', '로어북 넣기', '항상 켜진 항목과 키워드가 걸린 항목만 넣어요.'),
+        chk('after', '프리셋의 히스토리 뒤 블록 넣기', '후반 지시문 때문에 본편처럼 이어 쓰면 꺼 보세요.'),
+        el('label.dla-lab', {}, '요청 앞머리', head)),
+      box('출력',
+        el('label.dla-lab', {}, '출력 언어', lang, el('datalist', { id: 'dla-langs' }, ['한국어', 'English', '日本語', '中文'].map((v) => el('option', { value: v })))),
+        el('p.dla-hint', {}, '비워 두면 언어를 따로 지시하지 않아요. 목록에 없는 언어는 직접 적어도 돼요.'),
+        el('label.dla-lab', {}, '최대 응답 토큰', mt)),
+      box('모양', el('label.dla-lab', {}, '색', look)),
+      box('알아둘 것',
+        el('p.dla-hint', {}, '번역은 드림랜드 번역 설정(언어·지시문·번역용 연결)을 그대로 써요. 프리셋의 조건부 블록은 넣지 못하고, 온도 말고 다른 샘플링 값은 지금 켜진 프리셋 값을 따라요.'),
+        el('div.dla-row', {},
+          el('button.dla-btn', { type: 'button', onclick: () => {
+            const a = el('a', { href: URL.createObjectURL(new Blob([JSON.stringify(items, null, 2)], { type: 'application/json' })), download: 'dl-aside-backup.json' });
+            a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+          } }, '보관함 내보내기'),
+          el('span.dla-hint', {}, `v${manifest.version}`))),
     ];
   }
 
   // ───────── 드림랜드에 등록
   api.style(`
-.dla-ov{position:fixed;inset:0;z-index:9000;background:rgba(0,0,0,.35);display:flex;align-items:stretch;justify-content:center}
+.dla-ov{position:fixed;inset:0;z-index:9000;background:rgba(10,16,40,.45);display:flex;align-items:stretch;justify-content:center}
 .dla-ov[hidden]{display:none}
-.dla-win{background:var(--dla-bg);color:var(--dla-fg);opacity:1;width:100%;display:flex;flex-direction:column;min-height:0;--dla-line:color-mix(in srgb,var(--dla-fg) 18%,transparent);--dla-soft:color-mix(in srgb,var(--dla-fg) 7%,transparent)}
+.dla-ov,.dla-panel{--dla-mono:ui-monospace,'SF Mono',Menlo,Consolas,monospace;--dla-bg:#f4ecd9;--dla-card:#faf5e6;--dla-ink:#1f4fbf;--dla-fg:#1b2a5c;--dla-grid:rgba(31,79,191,.15);--dla-soft:rgba(31,79,191,.08);--dla-on:#f4ecd9}
+.dla-ov[data-look=night],.dla-panel[data-look=night]{--dla-bg:#131a2e;--dla-card:#19223b;--dla-ink:#8fb0ff;--dla-fg:#ece7d8;--dla-grid:rgba(143,176,255,.09);--dla-soft:rgba(143,176,255,.1);--dla-on:#131a2e}
+.dla-win{width:100%;display:flex;flex-direction:column;min-height:0;opacity:1;color:var(--dla-fg);background-color:var(--dla-bg);background-image:linear-gradient(var(--dla-grid) 1px,transparent 1px),linear-gradient(90deg,var(--dla-grid) 1px,transparent 1px);background-size:20px 20px}
+.dla-win *{box-sizing:border-box}
 .dla-body{display:flex;flex-direction:column;min-height:0;flex:1}
-.dla-head{display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid var(--dla-line);padding-top:max(10px,env(safe-area-inset-top))}
-.dla-title{font-size:15px}
-.dla-tabs{display:flex;gap:4px;flex:1;justify-content:center}
-.dla-tab,.dla-btn,.dla-chip,.dla-x,.dla-card{font:inherit;color:var(--dla-fg);opacity:1;background:none;border:1px solid var(--dla-line);border-radius:8px;cursor:pointer}
-.dla-tab{padding:6px 12px;border-color:transparent}
-.dla-tab.on{background:var(--dla-soft);border-color:var(--dla-line);font-weight:600}
-.dla-x{width:34px;height:34px;border-color:transparent}
-.dla-scroll{flex:1;overflow:auto;padding:12px;display:flex;flex-direction:column;gap:10px;padding-bottom:max(12px,env(safe-area-inset-bottom));-webkit-overflow-scrolling:touch}
+.dla-head{display:flex;align-items:center;gap:10px;padding:10px 12px;padding-top:max(10px,env(safe-area-inset-top));background:var(--dla-card);border-bottom:1px solid var(--dla-ink)}
+.dla-title{font-size:15px;line-height:1;color:var(--dla-ink);border:1px solid var(--dla-ink);padding:7px 9px;display:flex;flex-direction:column;gap:3px;letter-spacing:.02em}
+.dla-title small{font:600 8px var(--dla-mono);letter-spacing:.22em}
+.dla-tabs{display:flex;gap:6px;flex:1;justify-content:center;min-width:0}
+.dla-tab,.dla-btn,.dla-chip,.dla-x,.dla-card{font:inherit;color:var(--dla-ink);opacity:1;background:var(--dla-card);border:1px solid var(--dla-ink);cursor:pointer;-webkit-tap-highlight-color:transparent}
+.dla-tab{padding:7px 13px;font-size:13px;border-radius:999px;white-space:nowrap}
+.dla-tab.on{background:var(--dla-ink);color:var(--dla-on);font-weight:600}
+.dla-x{width:34px;height:34px;border-radius:50%;flex:none;font-size:13px}
+.dla-scroll{flex:1;overflow:auto;padding:14px 12px;display:flex;flex-direction:column;gap:14px;padding-bottom:max(14px,env(safe-area-inset-bottom));-webkit-overflow-scrolling:touch}
+.dla-box{background:var(--dla-card);border:1px solid var(--dla-ink);box-shadow:3px 3px 0 var(--dla-soft)}
+.dla-bar{display:flex;justify-content:space-between;align-items:center;gap:8px;background:var(--dla-ink);color:var(--dla-on);font:600 11px var(--dla-mono);letter-spacing:.14em;padding:5px 9px}
+.dla-bar span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dla-glyph{font-size:10px;letter-spacing:0}
+.dla-pad{padding:12px;display:flex;flex-direction:column;gap:10px}
 .dla-row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
-.dla-lab{display:flex;flex-direction:column;gap:4px;font-size:12px;flex:1;min-width:0}
+.dla-lab{display:flex;flex-direction:column;gap:5px;font:600 11px var(--dla-mono);letter-spacing:.08em;color:var(--dla-ink);flex:1;min-width:0}
 .dla-narrow{flex:0 0 84px}
-.dla-in{font:inherit;font-size:15px;color:var(--dla-fg);opacity:1;background:var(--dla-soft);border:1px solid var(--dla-line);border-radius:8px;padding:8px;width:100%;box-sizing:border-box;min-width:0}
-.dla-in option{color:#222;background:#fff}
-.dla-ta{resize:vertical;line-height:1.5}
-.dla-in::placeholder{color:var(--dla-fg);opacity:.5}
-.dla-setname{font-size:12px;opacity:.65;margin-bottom:4px}
+.dla-in{font:inherit;font-family:var(--dla-font,inherit);font-size:15px;font-weight:400;letter-spacing:0;color:var(--dla-fg);opacity:1;background:var(--dla-bg);border:1px solid var(--dla-ink);border-radius:0;padding:8px 9px;width:100%;min-width:0;outline:none}
+.dla-in:focus{box-shadow:inset 0 0 0 1px var(--dla-ink)}
+.dla-in option{color:#1b2a5c;background:#faf5e6}
+.dla-in::placeholder{color:var(--dla-fg);opacity:.45}
+.dla-ta{resize:vertical;line-height:1.6}
+.dla-set+.dla-set{border-top:1px dashed var(--dla-ink);padding-top:10px}
+.dla-setname{font:600 10px var(--dla-mono);letter-spacing:.12em;color:var(--dla-ink);opacity:.75;margin-bottom:6px}
 .dla-chips{display:flex;gap:6px;flex-wrap:wrap}
-.dla-chip{padding:6px 10px;font-size:13px;background:var(--dla-soft)}
-.dla-btn{padding:7px 12px;font-size:13px}
-.dla-main{background:var(--dla-fg);color:var(--dla-bg);border-color:var(--dla-fg);font-weight:600;padding:9px 20px}
-.dla-spin{font-size:13px;flex:1}
-.dla-status{background:var(--dla-soft);border:1px solid var(--dla-line);border-radius:8px;padding:8px 10px}
-.dla-dot{width:8px;height:8px;border-radius:50%;background:var(--dla-fg);animation:dla-pulse 1s ease-in-out infinite}
-@keyframes dla-pulse{50%{opacity:.2}}
-.dla-btn[disabled]{opacity:.5;cursor:default}
-.dla-item{border-top:1px solid var(--dla-line);padding-top:10px;display:flex;flex-direction:column;gap:8px}
-.dla-meta{font-size:13px;text-align:left}
-.dla-meta span{opacity:.6;font-size:12px}
-.dla-req summary{font-size:12px;opacity:.65;cursor:pointer}
-.dla-req pre{white-space:pre-wrap;font:inherit;font-size:13px;background:var(--dla-soft);padding:8px;border-radius:8px;margin:6px 0 0}
-.dla-out{display:flex;flex-direction:column;gap:8px}
-.dla-prose{line-height:1.7;overflow-wrap:anywhere}
+.dla-chip{padding:6px 12px;font-size:13px;border-radius:999px}
+.dla-chip:active,.dla-btn:active,.dla-card:active{background:var(--dla-soft)}
+.dla-btn{padding:6px 12px;font-size:12.5px;border-radius:999px}
+.dla-btn[disabled]{opacity:.45;cursor:default}
+.dla-main{background:var(--dla-ink);color:var(--dla-on);font-weight:600;font-size:14px;padding:9px 26px;letter-spacing:.06em}
+.dla-main:active{background:var(--dla-ink);opacity:.85}
+.dla-spin{font-size:13px;flex:1;color:var(--dla-ink)}
+.dla-status{border:1px dashed var(--dla-ink);background:var(--dla-soft);padding:8px 10px}
+.dla-dot{width:8px;height:8px;background:var(--dla-ink);animation:dla-pulse 1s steps(2) infinite}
+@keyframes dla-pulse{50%{opacity:.15}}
+.dla-meta{font-size:13px;text-align:left;color:var(--dla-fg)}
+.dla-meta strong{color:var(--dla-ink)}
+.dla-meta span{font:11px var(--dla-mono);opacity:.7}
+.dla-req summary{font:600 10px var(--dla-mono);letter-spacing:.1em;color:var(--dla-ink);cursor:pointer}
+.dla-req pre{white-space:pre-wrap;font:inherit;font-size:13px;background:var(--dla-bg);border:1px dashed var(--dla-ink);padding:8px;margin:6px 0 0;color:var(--dla-fg)}
+.dla-out{display:flex;flex-direction:column;gap:10px;border-top:1px solid var(--dla-ink);border-bottom:1px solid var(--dla-ink);padding:12px 0}
+.dla-prose{line-height:1.75;overflow-wrap:anywhere;color:var(--dla-fg)}
 .dla-prose img{max-width:100%}
-.dla-frame{width:100%;height:320px;border:1px solid var(--dla-line);border-radius:8px;background:#fff}
-.dla-acts .dla-btn{padding:6px 9px}
-.dla-nav{display:inline-flex;align-items:center;gap:4px;font-size:12px}
-.dla-list{display:flex;flex-direction:column;gap:6px}
-.dla-card{padding:10px;text-align:left;display:block;width:100%}
-.dla-peek{font-size:13px;opacity:.7;margin-top:4px;text-align:left}
-.dla-chk{display:inline-flex;gap:6px;align-items:center;font-size:13px}
+.dla-frame{width:100%;height:320px;border:1px solid var(--dla-ink);background:#fff}
+.dla-nav{display:inline-flex;align-items:center;gap:4px;font:11px var(--dla-mono);color:var(--dla-ink)}
+.dla-list{display:flex;flex-direction:column;gap:10px}
+.dla-card{padding:10px 12px;text-align:left;display:block;width:100%;border-radius:0;box-shadow:3px 3px 0 var(--dla-soft)}
+.dla-peek{font-size:13px;opacity:.75;margin-top:5px;text-align:left;color:var(--dla-fg);line-height:1.5}
+.dla-chk{display:inline-flex;gap:7px;align-items:center;font-size:13px;color:var(--dla-fg)}
+.dla-chk input{accent-color:var(--dla-ink);width:16px;height:16px;flex:none}
 .dla-block{display:flex;align-items:flex-start}
-.dla-block small{display:block;opacity:.6}
-.dla-hint,.dla-empty{font-size:12px;opacity:.65;margin:0;line-height:1.6}
-.dla-empty{padding:24px 0;text-align:center;font-size:13px}
+.dla-block small{display:block;opacity:.65;font-size:12px;margin-top:2px}
+.dla-hint,.dla-empty{font-size:12px;opacity:.7;margin:0;line-height:1.6;color:var(--dla-fg)}
+.dla-empty{padding:28px 12px;text-align:center;font-size:13px;background:var(--dla-card);border:1px dashed var(--dla-ink)}
 .dla-panel{display:flex;flex-direction:column;gap:6px;padding:8px}
-@media (min-width:900px){.dla-ov{align-items:center}.dla-win{width:min(760px,92vw);height:min(86vh,900px);border-radius:14px;overflow:hidden;box-shadow:0 12px 40px rgba(0,0,0,.3)}}
+@media (min-width:900px){.dla-ov{align-items:center}.dla-win{width:min(760px,92vw);height:min(86vh,900px);border:1px solid var(--dla-ink);box-shadow:8px 8px 0 rgba(10,16,40,.35);overflow:hidden}}
 `);
 
   api.command('aside', { help: '곁방 열기. 뒤에 요청을 적으면 바로 돌려요. 예: /aside 지금 속마음 알려줘', run: (arg) => { open('run'); if (arg && String(arg).trim()) run(arg, ''); } });
@@ -537,6 +571,7 @@ export function activate(api) {
       render: (chat) => {
         const root = el('div.dla-panel', {}, el('button.dla-btn.dla-main', { type: 'button', onclick: () => open('run') }, '곁방 열기'));
         ready.then(() => {
+          root.dataset.look = lookMode();
           for (const x of items.filter((i) => chat && i.chatId === chat.id).slice(0, 8)) {
             root.append(el('button.dla-card', { type: 'button', onclick: () => { viewing = x.id; open('box'); } }, el('div.dla-meta', {}, el('strong', {}, (x.fav ? '★ ' : '') + (x.label || cut(x.req, 30))), el('span', {}, ` · ${when(x.at)}`))));
           }
