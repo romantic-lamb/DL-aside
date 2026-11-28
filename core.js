@@ -5,7 +5,7 @@
 export const manifest = {
   id: 'dl-aside',
   name: '곁방',
-  version: '0.1.0',
+  version: '0.1.1',
   author: 'romantic-lamb',
   description: 'OOC·QR 요청을 본편 채팅 밖에서 따로 돌리고 결과를 보관해요. RP 프리셋 선택, HTML 결과, 번역 지원. /aside 로 열어요.',
 };
@@ -313,10 +313,21 @@ export function activate(api) {
       ov = el('div.dla-ov', { onclick: (e) => { if (e.target === ov) close(); } }, el('div.dla-win', {}, bodyEl));
       document.body.append(ov);
     }
-    const cs = getComputedStyle(document.body);
-    const bg = cs.backgroundColor;
-    ov.style.setProperty('--dla-bg', !bg || /rgba?\(0, 0, 0, 0\)|transparent/.test(bg) ? '#fff' : bg);
-    ov.style.setProperty('--dla-fg', cs.color || '#222');
+    // 테마 색 따라가기: 실제로 칠해진 배경을 찾고, 글자색이 배경과 안 구분되면 명암으로 직접 고른다
+    const rgb = (v) => { const m = String(v || '').match(/[\d.]+/g); return m && m.length >= 3 ? m.map(Number) : null; };
+    const lum = (c) => (0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]) / 255;
+    let bg = null;
+    const first = document.body.firstElementChild;
+    for (const n of [document.querySelector('.msgs'), document.querySelector('main'), first && first !== ov ? first : null, document.body, document.documentElement]) {
+      if (!n) continue;
+      const c = rgb(getComputedStyle(n).backgroundColor);
+      if (c && (c.length < 4 || c[3] > 0.5)) { bg = c; break; }
+    }
+    if (!bg) bg = matchMedia('(prefers-color-scheme: dark)').matches ? [24, 24, 27] : [255, 255, 255];
+    let fg = rgb(getComputedStyle(document.body).color);
+    if (!fg || (fg.length > 3 && fg[3] < 0.8) || Math.abs(lum(fg) - lum(bg)) < 0.45) fg = lum(bg) > 0.5 ? [34, 34, 38] : [238, 238, 240];
+    ov.style.setProperty('--dla-bg', `rgb(${bg.slice(0, 3).join(',')})`);
+    ov.style.setProperty('--dla-fg', `rgb(${fg.slice(0, 3).join(',')})`);
     ov.hidden = false;
     ready.then(paint);
   }
@@ -442,12 +453,12 @@ export function activate(api) {
   api.style(`
 .dla-ov{position:fixed;inset:0;z-index:9000;background:rgba(0,0,0,.35);display:flex;align-items:stretch;justify-content:center}
 .dla-ov[hidden]{display:none}
-.dla-win{background:var(--dla-bg);color:var(--dla-fg);width:100%;display:flex;flex-direction:column;min-height:0;--dla-line:color-mix(in srgb,var(--dla-fg) 18%,transparent);--dla-soft:color-mix(in srgb,var(--dla-fg) 7%,transparent)}
+.dla-win{background:var(--dla-bg);color:var(--dla-fg);opacity:1;width:100%;display:flex;flex-direction:column;min-height:0;--dla-line:color-mix(in srgb,var(--dla-fg) 18%,transparent);--dla-soft:color-mix(in srgb,var(--dla-fg) 7%,transparent)}
 .dla-body{display:flex;flex-direction:column;min-height:0;flex:1}
 .dla-head{display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid var(--dla-line);padding-top:max(10px,env(safe-area-inset-top))}
 .dla-title{font-size:15px}
 .dla-tabs{display:flex;gap:4px;flex:1;justify-content:center}
-.dla-tab,.dla-btn,.dla-chip,.dla-x,.dla-card{font:inherit;color:inherit;background:none;border:1px solid var(--dla-line);border-radius:8px;cursor:pointer}
+.dla-tab,.dla-btn,.dla-chip,.dla-x,.dla-card{font:inherit;color:var(--dla-fg);opacity:1;background:none;border:1px solid var(--dla-line);border-radius:8px;cursor:pointer}
 .dla-tab{padding:6px 12px;border-color:transparent}
 .dla-tab.on{background:var(--dla-soft);border-color:var(--dla-line);font-weight:600}
 .dla-x{width:34px;height:34px;border-color:transparent}
@@ -455,9 +466,10 @@ export function activate(api) {
 .dla-row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 .dla-lab{display:flex;flex-direction:column;gap:4px;font-size:12px;flex:1;min-width:0}
 .dla-narrow{flex:0 0 84px}
-.dla-in{font:inherit;font-size:15px;color:inherit;background:var(--dla-soft);border:1px solid var(--dla-line);border-radius:8px;padding:8px;width:100%;box-sizing:border-box;min-width:0}
+.dla-in{font:inherit;font-size:15px;color:var(--dla-fg);opacity:1;background:var(--dla-soft);border:1px solid var(--dla-line);border-radius:8px;padding:8px;width:100%;box-sizing:border-box;min-width:0}
 .dla-in option{color:#222;background:#fff}
 .dla-ta{resize:vertical;line-height:1.5}
+.dla-in::placeholder{color:var(--dla-fg);opacity:.5}
 .dla-setname{font-size:12px;opacity:.65;margin-bottom:4px}
 .dla-chips{display:flex;gap:6px;flex-wrap:wrap}
 .dla-chip{padding:6px 10px;font-size:13px;background:var(--dla-soft)}
