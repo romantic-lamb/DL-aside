@@ -5,7 +5,7 @@
 export const manifest = {
   id: 'dl-aside',
   name: '곁방',
-  version: '0.2.1',
+  version: '0.2.2',
   author: 'romantic-lamb',
   description: 'OOC·QR 요청을 본편 채팅 밖에서 따로 돌리고 결과를 보관해요. RP 프리셋 선택, HTML 결과, 번역 지원. /aside 로 열어요.',
 };
@@ -506,7 +506,7 @@ export function activate(api) {
 .dla-win *{box-sizing:border-box}
 .dla-body{display:flex;flex-direction:column;min-height:0;flex:1}
 .dla-head{display:flex;align-items:center;gap:10px;padding:10px 12px;padding-top:max(10px,env(safe-area-inset-top));background:var(--dla-card);border-bottom:1px solid var(--dla-ink)}
-.dla-title{border-radius:10px;font-size:15px;line-height:1;color:var(--dla-ink);border:1px solid var(--dla-ink);padding:7px 9px;display:flex;flex-direction:column;gap:3px;letter-spacing:.02em}
+.dla-title{font-size:15px;line-height:1;color:var(--dla-ink);border:1px solid var(--dla-ink);padding:7px 9px;display:flex;flex-direction:column;gap:3px;letter-spacing:.02em}
 .dla-title small{font:600 8px var(--dla-mono);letter-spacing:.22em}
 .dla-tabs{display:flex;gap:6px;flex:1;justify-content:center;min-width:0}
 .dla-tab,.dla-btn,.dla-chip,.dla-x,.dla-card{font:inherit;color:var(--dla-ink);opacity:1;background:var(--dla-card);border:1px solid var(--dla-ink);cursor:pointer;-webkit-tap-highlight-color:transparent}
@@ -514,7 +514,7 @@ export function activate(api) {
 .dla-tab.on{background:var(--dla-ink);color:var(--dla-on);font-weight:600}
 .dla-x{width:34px;height:34px;border-radius:50%;flex:none;font-size:13px}
 .dla-scroll{flex:1;overflow:auto;padding:14px 12px;display:flex;flex-direction:column;gap:14px;padding-bottom:max(14px,env(safe-area-inset-bottom));-webkit-overflow-scrolling:touch}
-.dla-box{border-radius:14px;overflow:hidden;background:var(--dla-card);border:1px solid var(--dla-ink);box-shadow:3px 3px 0 var(--dla-soft)}
+.dla-box{background:var(--dla-card);border:1px solid var(--dla-ink);box-shadow:3px 3px 0 var(--dla-soft)}
 .dla-bar{display:flex;justify-content:space-between;align-items:center;gap:8px;background:var(--dla-ink);color:var(--dla-on);font:600 11px var(--dla-mono);letter-spacing:.14em;padding:5px 9px}
 .dla-bar span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .dla-glyph{font-size:10px;letter-spacing:0}
@@ -522,7 +522,7 @@ export function activate(api) {
 .dla-row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 .dla-lab{display:flex;flex-direction:column;gap:5px;font:600 11px var(--dla-mono);letter-spacing:.08em;color:var(--dla-ink);flex:1;min-width:0}
 .dla-narrow{flex:0 0 84px}
-.dla-in{font:inherit;font-family:var(--dla-font,inherit);font-size:15px;font-weight:400;letter-spacing:0;color:var(--dla-fg);opacity:1;background:var(--dla-bg);border:1px solid var(--dla-ink);border-radius:10px;padding:8px 11px;width:100%;min-width:0;outline:none}
+.dla-in{font:inherit;font-family:var(--dla-font,inherit);font-size:15px;font-weight:400;letter-spacing:0;color:var(--dla-fg);opacity:1;background:var(--dla-bg);border:1px solid var(--dla-ink);border-radius:0;padding:8px 9px;width:100%;min-width:0;outline:none}
 .dla-in:focus{box-shadow:inset 0 0 0 1px var(--dla-ink)}
 .dla-in option{color:#1b2a5c;background:#faf5e6}
 .dla-in::placeholder{color:var(--dla-fg);opacity:.45}
@@ -537,30 +537,30 @@ export function activate(api) {
 .dla-main{background:var(--dla-ink);color:var(--dla-on);font-weight:600;font-size:14px;padding:9px 26px;letter-spacing:.06em}
 .dla-main:active{background:var(--dla-ink);opacity:.85}
 .dla-spin{font-size:13px;flex:1;color:var(--dla-ink)}
-.dla-status{border-radius:10px;border:1px dashed var(--dla-ink);background:var(--dla-soft);padding:8px 10px}
-.dla-dot{border-radius:50%;width:8px;height:8px;background:var(--dla-ink);animation:dla-pulse 1s steps(2) infinite}
+.dla-status{border:1px dashed var(--dla-ink);background:var(--dla-soft);padding:8px 10px}
+.dla-dot{width:8px;height:8px;background:var(--dla-ink);animation:dla-pulse 1s steps(2) infinite}
 @keyframes dla-pulse{50%{opacity:.15}}
 .dla-meta{font-size:13px;text-align:left;color:var(--dla-fg)}
 .dla-meta strong{color:var(--dla-ink)}
 .dla-meta span{font:11px var(--dla-mono);opacity:.7}
 .dla-req summary{font:600 10px var(--dla-mono);letter-spacing:.1em;color:var(--dla-ink);cursor:pointer}
-.dla-req pre{white-space:pre-wrap;font:inherit;font-size:13px;background:var(--dla-bg);border:1px dashed var(--dla-ink);border-radius:10px;padding:8px 10px;margin:6px 0 0;color:var(--dla-fg)}
+.dla-req pre{white-space:pre-wrap;font:inherit;font-size:13px;background:var(--dla-bg);border:1px dashed var(--dla-ink);padding:8px;margin:6px 0 0;color:var(--dla-fg)}
 .dla-out{display:flex;flex-direction:column;gap:10px;border-top:1px solid var(--dla-ink);border-bottom:1px solid var(--dla-ink);padding:12px 0}
 .dla-prose{line-height:1.75;overflow-wrap:anywhere;color:var(--dla-fg)}
 .dla-prose img{max-width:100%}
-.dla-frame{border-radius:10px;width:100%;height:320px;border:1px solid var(--dla-ink);background:#fff}
+.dla-frame{width:100%;height:320px;border:1px solid var(--dla-ink);background:#fff}
 .dla-nav{display:inline-flex;align-items:center;gap:4px;font:11px var(--dla-mono);color:var(--dla-ink)}
 .dla-list{display:flex;flex-direction:column;gap:10px}
-.dla-card{padding:10px 12px;text-align:left;display:block;width:100%;border-radius:14px;box-shadow:3px 3px 0 var(--dla-soft)}
+.dla-card{padding:10px 12px;text-align:left;display:block;width:100%;border-radius:0;box-shadow:3px 3px 0 var(--dla-soft)}
 .dla-peek{font-size:13px;opacity:.75;margin-top:5px;text-align:left;color:var(--dla-fg);line-height:1.5}
 .dla-chk{display:inline-flex;gap:7px;align-items:center;font-size:13px;color:var(--dla-fg)}
 .dla-chk input{accent-color:var(--dla-ink);width:16px;height:16px;flex:none}
 .dla-block{display:flex;align-items:flex-start}
 .dla-block small{display:block;opacity:.65;font-size:12px;margin-top:2px}
 .dla-hint,.dla-empty{font-size:12px;opacity:.7;margin:0;line-height:1.6;color:var(--dla-fg)}
-.dla-empty{border-radius:14px;padding:28px 12px;text-align:center;font-size:13px;background:var(--dla-card);border:1px dashed var(--dla-ink)}
+.dla-empty{padding:28px 12px;text-align:center;font-size:13px;background:var(--dla-card);border:1px dashed var(--dla-ink)}
 .dla-panel{display:flex;flex-direction:column;gap:6px;padding:8px}
-@media (min-width:900px){.dla-ov{align-items:center}.dla-win{width:min(760px,92vw);height:min(86vh,900px);border:1px solid var(--dla-ink);border-radius:18px;box-shadow:8px 8px 0 rgba(10,16,40,.35);overflow:hidden}}
+@media (min-width:900px){.dla-ov{align-items:center}.dla-win{width:min(760px,92vw);height:min(86vh,900px);border:1px solid var(--dla-ink);box-shadow:8px 8px 0 rgba(10,16,40,.35);overflow:hidden}}
 `);
 
   api.command('aside', { help: '곁방 열기. 뒤에 요청을 적으면 바로 돌려요. 예: /aside 지금 속마음 알려줘', run: (arg) => { open('run'); if (arg && String(arg).trim()) run(arg, ''); } });
