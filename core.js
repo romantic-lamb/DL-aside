@@ -5,7 +5,7 @@
 export const manifest = {
   id: 'dl-aside',
   name: '곁방',
-  version: '0.1.2',
+  version: '0.1.3',
   author: 'romantic-lamb',
   description: 'OOC·QR 요청을 본편 채팅 밖에서 따로 돌리고 결과를 보관해요. RP 프리셋 선택, HTML 결과, 번역 지원. /aside 로 열어요.',
 };
@@ -19,7 +19,8 @@ const DEF_OPT = {
   allSets: false,   // 이 채팅에 안 켜진 QR 세트도 보기
   head: '[OOC: 롤플레이를 잠시 멈추고, 위 대화와 설정을 바탕으로 아래 요청에만 답해 주세요. 본편을 이어 쓰지 않습니다.]',
   presetByChat: {},
-  connByChat: {},   // 채팅별로 고른 연결 (없으면 채팅방 연결)
+  connByChat: {},
+  lang: '',         // 출력 언어 ('' = 지정 안 함)   // 채팅별로 고른 연결 (없으면 채팅방 연결)
 };
 
 const TR_SYSTEM = 'You are a professional literary translator. Output only the translation, with no preface or notes. Keep every HTML tag, attribute, CSS, script and Markdown marker exactly as it is and translate only the human-readable text.';
@@ -153,7 +154,9 @@ export function activate(api) {
     const parts = [];
     if (lines.length) parts.push(`<chat_history>\n${lines.join('\n\n')}\n</chat_history>`);
     if (opt.after && after.length) parts.push(after.join('\n\n'));
-    parts.push(`${mx(opt.head)}\n\n<request>\n${mx(request)}\n</request>`.trim());
+    const lang = String(opt.lang || '').trim();
+    const langLine = lang ? `\n\n[Output language: write the whole answer in ${lang}. If the answer contains HTML/CSS/code, keep the code as it is and write only the visible text in ${lang}.]` : '';
+    parts.push(`${mx(opt.head)}\n\n<request>\n${mx(request)}\n</request>${langLine}`.trim());
     return { system: before.join('\n\n') || `You are ${ch.name || 'the character'}'s author.`, user: parts.join('\n\n'), count: hist.length, skipped, c };
   }
 
@@ -178,7 +181,7 @@ export function activate(api) {
     let built, preset;
     try { preset = presetFor(cur().chat); built = build(request, preset); } catch (e) { return toast(e.message, 'err'); }
     const ac = new AbortController();
-    job = { ac, label: label || cut(request, 24) };
+    job = { ac, label: label || cut(request, 24), kind: 'gen', itemId: into ? into.id : null };
     paint();
     try {
       const temp = preset.params && preset.params.temperature;
@@ -229,7 +232,7 @@ export function activate(api) {
     let conn = null;
     try { conn = S.helperConn('translate', c.chat); } catch (e) { conn = null; }
     const ac = new AbortController();
-    job = { ac, label: '번역' };
+    job = { ac, label: '번역', kind: 'tr', itemId: it.id };
     paint();
     try {
       let out = await api.ai.quick(TR_SYSTEM, prompt, {
@@ -380,10 +383,10 @@ export function activate(api) {
           if (!q.ok) toast('스크립트형 QR이라 입력칸에 넣었어요. 요청 문장만 남기고 돌려 주세요.');
         },
       }, i.label || cut(i.text, 14))))));
-    const bar = job
-      ? el('div.dla-row', {}, el('span.dla-spin', {}, `“${job.label}” 쓰는 중…`), el('button.dla-btn', { type: 'button', onclick: () => job && job.ac.abort() }, '중단'))
-      : el('div.dla-row', {}, el('button.dla-btn.dla-main', { type: 'button', onclick: () => go(ta.value, '') }, '돌리기'));
     const it = items.find((x) => x.id === viewing && x.chatId === c.chat.id);
+    const bar = job && !(it && job.itemId === it.id) // 보고 있는 결과의 작업이면 결과 쪽에 상태를 띄운다
+      ? statusBar()
+      : el('div.dla-row', {}, el('button.dla-btn.dla-main', { type: 'button', disabled: !!job, onclick: () => go(ta.value, '') }, '돌리기'));
     return [
       el('div.dla-row', {}, el('label.dla-lab', {}, '프리셋', sel), el('label.dla-lab.dla-narrow', {}, '대화 수', num)),
       el('label.dla-lab', {}, '연결', csel),
@@ -393,7 +396,13 @@ export function activate(api) {
     ];
   }
 
+  const jobText = () => (job.kind === 'tr' ? '번역 중…' : `“${job.label}” 쓰는 중…`);
+  function statusBar() {
+    return el('div.dla-row.dla-status', { role: 'status' }, el('span.dla-dot'), el('span.dla-spin', {}, jobText()), el('button.dla-btn', { type: 'button', onclick: () => job && job.ac.abort() }, '중단'));
+  }
+
   function viewItem(it) {
+    const mine = job && job.itemId === it.id;
     const ver = it.vers[it.cur] || it.vers[0];
     const text = ver.showTr && ver.tr ? ver.tr : ver.text;
     const b = (label, fn, cls) => el('button.dla-btn' + (cls || ''), { type: 'button', onclick: fn }, label);
@@ -405,10 +414,11 @@ export function activate(api) {
       el('div.dla-meta', {}, el('strong', {}, it.label || cut(it.req, 40)), el('span', {}, ` · ${it.charName || it.chatName} · ${when(ver.at)} · ${[it.preset, ver.model].filter(Boolean).join(' · ')}`)),
       el('details.dla-req', {}, el('summary', {}, '요청 보기'), el('pre', {}, it.req)),
       renderText(text, it.html),
+      mine ? statusBar() : null,
       el('div.dla-row.dla-acts', {},
         nav,
         b('다시 돌리기', () => { if (cur().chat && cur().chat.id === it.chatId) run(it.req, it.label, it); else toast('이 결과를 만든 채팅방에서만 다시 돌릴 수 있어요.', 'err'); }),
-        b(ver.tr ? (ver.showTr ? '원문' : '번역') : '번역', () => translate(it)),
+        mine && job.kind === 'tr' ? el('button.dla-btn', { type: 'button', disabled: true }, '번역 중…') : b(ver.tr ? (ver.showTr ? '원문' : '번역') : '번역', () => translate(it)),
         ver.tr ? b('재번역', () => { delete ver.tr; translate(it); }) : null,
         b(it.html ? '글로 보기' : 'HTML로 보기', () => { it.html = !it.html; saveItems(); paint(); }),
         b('복사', async () => { try { await navigator.clipboard.writeText(text); toast('복사했어요.', 'ok'); } catch (e) { toast('복사하지 못했어요.', 'err'); } }),
@@ -443,6 +453,7 @@ export function activate(api) {
   function viewOpt() {
     const chk = (key, label, hint) => el('label.dla-chk.dla-block', {}, el('input', { type: 'checkbox', checked: opt[key], onchange: (e) => { opt[key] = e.target.checked; saveOpt(); } }), el('span', {}, label, hint ? el('small', {}, hint) : null));
     const mt = el('input.dla-in.dla-num', { type: 'number', min: '256', value: String(opt.maxTokens), onchange: () => { opt.maxTokens = Math.max(256, parseInt(mt.value, 10) || 4000); saveOpt(); } });
+    const lang = el('input.dla-in', { type: 'text', list: 'dla-langs', placeholder: '지정 안 함', value: opt.lang || '', onchange: () => { opt.lang = lang.value.trim(); saveOpt(); } });
     const head = el('textarea.dla-in.dla-ta', { rows: '3', onchange: () => { opt.head = head.value; saveOpt(); } });
     head.value = opt.head;
     return [
@@ -450,6 +461,8 @@ export function activate(api) {
       chk('allSets', '모든 QR 세트 보기', '이 채팅에 켜지지 않은 세트도 보여요.'),
       chk('lore', '로어북 넣기', '항상 켜진 항목과 키워드가 걸린 항목만 넣어요.'),
       chk('after', '프리셋의 히스토리 뒤 블록 넣기', '후반 지시문 때문에 본편처럼 이어 쓰면 꺼 보세요.'),
+      el('label.dla-lab', {}, '출력 언어', lang, el('datalist', { id: 'dla-langs' }, ['한국어', 'English', '日本語', '中文'].map((v) => el('option', { value: v })))),
+      el('p.dla-hint', {}, '비워 두면 언어를 따로 지시하지 않아요. 목록에 없는 언어는 직접 적어도 돼요.'),
       el('label.dla-lab', {}, '최대 응답 토큰', mt),
       el('label.dla-lab', {}, '요청 앞머리', head),
       el('p.dla-hint', {}, '번역은 드림랜드 번역 설정(언어·지시문·번역용 연결)을 그대로 써요. 프리셋의 조건부 블록은 넣지 못하고, 온도 말고 다른 샘플링 값은 지금 켜진 프리셋 값을 따라요.'),
@@ -488,7 +501,11 @@ export function activate(api) {
 .dla-chip{padding:6px 10px;font-size:13px;background:var(--dla-soft)}
 .dla-btn{padding:7px 12px;font-size:13px}
 .dla-main{background:var(--dla-fg);color:var(--dla-bg);border-color:var(--dla-fg);font-weight:600;padding:9px 20px}
-.dla-spin{font-size:13px;opacity:.75;flex:1}
+.dla-spin{font-size:13px;flex:1}
+.dla-status{background:var(--dla-soft);border:1px solid var(--dla-line);border-radius:8px;padding:8px 10px}
+.dla-dot{width:8px;height:8px;border-radius:50%;background:var(--dla-fg);animation:dla-pulse 1s ease-in-out infinite}
+@keyframes dla-pulse{50%{opacity:.2}}
+.dla-btn[disabled]{opacity:.5;cursor:default}
 .dla-item{border-top:1px solid var(--dla-line);padding-top:10px;display:flex;flex-direction:column;gap:8px}
 .dla-meta{font-size:13px;text-align:left}
 .dla-meta span{opacity:.6;font-size:12px}
