@@ -5,9 +5,9 @@
 export const manifest = {
   id: 'dl-aside',
   name: '곁방',
-  version: '0.2.2',
+  version: '0.3.0',
   author: 'romantic-lamb',
-  description: 'OOC·QR 요청을 본편 채팅 밖에서 따로 돌리고 결과를 보관해요. RP 프리셋 선택, HTML 결과, 번역 지원. /aside 로 열어요.',
+  description: 'OOC·QR 요청을 본편 채팅 밖에서 따로 돌리고 결과를 보관해요. 골라 둔 QR은 본편에서 눌러도 곁방으로 빠져요. RP 프리셋 선택, HTML 결과, 번역 지원. /aside 로 열어요.',
 };
 
 const DEF_OPT = {
@@ -17,6 +17,9 @@ const DEF_OPT = {
   after: true,      // 프리셋의 히스토리 뒤 블록(후반 지시문) 넣기
   quick: true,      // QR 누르면 바로 실행
   allSets: false,   // 이 채팅에 안 켜진 QR 세트도 보기
+  divertOn: true,   // 본편 QR 줄에서 누른 QR 가운데 골라 둔 것을 곁방으로 돌리기
+  divert: {},       // 곁방으로 돌릴 QR (버튼 id → true)
+  divertShow: false, // 가로챈 QR을 돌릴 때 곁방 창 열기
   head: '[OOC: 롤플레이를 잠시 멈추고, 위 대화와 설정을 바탕으로 아래 요청에만 답해 주세요. 본편을 이어 쓰지 않습니다.]',
   presetByChat: {},
   connByChat: {},
@@ -203,7 +206,10 @@ export function activate(api) {
       }
       await saveItems();
       viewing = it.id; draft = '';
-      if (!ov || ov.hidden) toast(`곁방: “${job.label}” 완성`, 'ok');
+      if (!ov || ov.hidden) {
+        const id = it.id;
+        toast(el('span', {}, `곁방: “${job.label}” 완성 `, el('button.dla-toastbtn', { type: 'button', onclick: () => { viewing = id; open('box'); } }, '보기')), 'ok');
+      }
     } catch (e) {
       if (e && e.name !== 'AbortError') { console.error('[곁방]', e); toast('실패: ' + (e.message || e), 'err'); }
     } finally { job = null; paint(); }
@@ -293,19 +299,22 @@ export function activate(api) {
   }
 
   // ───────── QR 읽기 (드림랜드 QR 저장소: settings.qr.sets)
-  function qrSets(chat) {
+  function qrRaw(chat, all) {
     const q = S.settings.qr || {};
     let sets = Array.isArray(q.sets) ? q.sets.slice() : [];
     if (!q.migrated && Array.isArray(S.settings.quick) && S.settings.quick.length) {
       sets.push({ id: 'legacy', name: 'QR', scope: 'global', on: true, items: S.settings.quick.map((x, i) => ({ id: 'q' + i, label: x.label, text: x.text, kind: 'send' })) });
     }
-    if (!opt.allSets) {
+    if (!all) {
       const off = (chat && chat.qrOff) || [];
       sets = sets.filter((s) => s.on !== false && !off.includes(s.id) && !off.includes(s.name) && (
         s.scope === 'char' ? (s.charIds || []).some((id) => ((chat && chat.charIds) || []).includes(id))
           : s.scope === 'chat' ? (s.chatIds || []).includes(chat && chat.id) : true));
     }
-    return sets.map((s) => ({ name: s.name, items: (s.items || []).filter((i) => !i.hidden && i.text) })).filter((s) => s.items.length);
+    return sets;
+  }
+  function qrSets(chat, all = opt.allSets) {
+    return qrRaw(chat, all).map((s) => ({ name: s.name, items: (s.items || []).filter((i) => !i.hidden && i.text) })).filter((s) => s.items.length);
   }
   function qrText(item) {
     const t = String(item.text || '').trim();
@@ -314,6 +323,52 @@ export function activate(api) {
     if (m && !/\|\s*\//.test(m[1])) return { text: m[1].trim().replace(/^"([\s\S]*)"$/, '$1'), ok: true };
     return { text: t, ok: false }; // 여러 명령이 이어진 스크립트는 그대로 돌릴 수 없다
   }
+
+  // ───────── 본편 QR 줄 가로채기
+  // 드림랜드 QR 버튼(.qr--button)에는 id가 없어서, 버튼에 적힌 이름과 툴팁으로 어느 QR인지 찾는다.
+  // 골라 둔 QR이면 드림랜드가 받기 전에(캡처 단계) 눌림을 가져와 곁방에서 돌린다 — 본편 채팅에는 아무것도 보내지 않는다.
+  let pressAt = 0, pressTouch = false;
+  function divertHit(btn) {
+    if (!opt.divertOn || !btn || btn.closest('.th-btns, .dla-ov')) return null;
+    const c = cur();
+    if (!c.chat) return null;
+    const label = [...btn.childNodes].filter((n) => !(n.nodeType === 1 && n.classList.contains('qr-pin'))).map((n) => n.textContent).join('');
+    const title = btn.getAttribute('title') || '';
+    for (const set of qrRaw(c.chat, false)) {
+      for (const i of set.items || []) {
+        if (i.hidden || !i.text || !opt.divert[i.id]) continue;
+        if (String(i.label == null ? '' : i.label) === label && (i.title || String(i.text).slice(0, 200)) === title) return { item: i, set };
+      }
+    }
+    return null;
+  }
+  const onPressDown = (e) => { pressAt = Date.now(); pressTouch = e.pointerType === 'touch'; };
+  function onQrClick(e) {
+    const btn = e.target && e.target.closest ? e.target.closest('.qr--button') : null;
+    if (!btn) return;
+    if (pressTouch && Date.now() - pressAt >= 480) return; // 길게 눌러 메뉴를 연 손가락은 건드리지 않는다
+    const hit = divertHit(btn);
+    if (!hit) return;
+    e.preventDefault(); e.stopPropagation();
+    const q = qrText(hit.item);
+    let text = q.text;
+    let typed = '';
+    try { typed = (api.chat.getInput && api.chat.getInput()) || ''; } catch (err) { typed = ''; }
+    if (q.ok && hit.set.inject && typed.trim()) { // 세트의 “입력한 글과 합치기”를 따라간다
+      text = hit.set.before ? `${text} ${typed}` : `${typed} ${text}`;
+      try { api.chat.setInput(''); } catch (err) { /* 무시 */ }
+    }
+    const label = hit.item.label || cut(text, 20);
+    if (!q.ok) {
+      draft = text; open('run');
+      return toast('스크립트형 QR이라 곁방 입력칸에 넣었어요. 요청 문장만 남기고 돌려 주세요.');
+    }
+    if (job) return toast('곁방이 다른 요청을 돌리는 중이에요. 끝난 뒤에 다시 눌러 주세요.', 'err');
+    if (opt.divertShow) open('run'); else toast(`곁방에서 “${label}” 돌리는 중… 본편에는 남지 않아요.`);
+    run(text, label);
+  }
+  document.addEventListener('pointerdown', onPressDown, true);
+  document.addEventListener('click', onQrClick, true);
 
   // ───────── 화면
   function open(next) {
@@ -472,10 +527,23 @@ export function activate(api) {
     head.value = opt.head;
     const look = el('select.dla-in', { onchange: () => { opt.look = look.value; saveOpt(); applyLook(); } },
       [['auto', '자동 (드림랜드 밝기에 맞춤)'], ['paper', '모눈종이'], ['night', '밤']].map(([v, t]) => { const o = el('option', { value: v }, t); o.selected = (opt.look || 'auto') === v; return o; }));
+    const marks = qrSets(cur().chat, true).map((s) => el('div.dla-set', {}, el('div.dla-setname', {}, s.name),
+      el('div.dla-chips', {}, s.items.map((i) => el('button.dla-chip' + (opt.divert[i.id] ? '.on' : ''), {
+        type: 'button', 'aria-pressed': opt.divert[i.id] ? 'true' : 'false', title: cut(i.text, 200), onclick: () => {
+          if (opt.divert[i.id]) delete opt.divert[i.id]; else opt.divert[i.id] = true;
+          saveOpt(); paint();
+        },
+      }, (qrText(i).ok ? '' : '⚠ ') + (i.label || cut(i.text, 14)))))));
     return [
       box('QR',
         chk('quick', 'QR을 누르면 바로 돌리기', '끄면 입력칸에만 넣어요.'),
         chk('allSets', '모든 QR 세트 보기', '이 채팅에 켜지지 않은 세트도 보여요.')),
+      box('본편 QR 가로채기',
+        chk('divertOn', '고른 QR은 본편에서 눌러도 곁방으로', '채팅에 보내지 않고 곁방에서 돌려 보관함에 넣어요. 본편 기록에는 남지 않아요.'),
+        chk('divertShow', '돌릴 때 곁방 창 열기', '끄면 알림만 띄우고 뒤에서 돌려요.'),
+        el('p.dla-hint', {}, '곁방으로 돌릴 QR을 눌러 골라 주세요. 고르지 않은 QR은 평소처럼 본편에 보내요.'),
+        marks.length ? marks : el('p.dla-hint', {}, 'QR 세트가 없어요.'),
+        el('p.dla-hint', {}, '⚠ 표시는 명령이 여러 개 이어진 스크립트형이라 바로 돌리지 못하고 곁방 입력칸에 넣어요. 이름과 툴팁이 똑같은 QR이 둘이면 함께 걸릴 수 있어요.')),
       box('프롬프트',
         chk('lore', '로어북 넣기', '항상 켜진 항목과 키워드가 걸린 항목만 넣어요.'),
         chk('after', '프리셋의 히스토리 뒤 블록 넣기', '후반 지시문 때문에 본편처럼 이어 쓰면 꺼 보세요.'),
@@ -532,6 +600,8 @@ export function activate(api) {
 .dla-chips{display:flex;gap:6px;flex-wrap:wrap}
 .dla-chip{padding:6px 12px;font-size:13px;border-radius:999px}
 .dla-chip:active,.dla-btn:active,.dla-card:active{background:var(--dla-soft)}
+.dla-chip.on{background:var(--dla-ink);color:var(--dla-on);font-weight:600}
+.dla-toastbtn{font:inherit;font-weight:600;margin-left:6px;padding:2px 10px;border:1px solid currentColor;border-radius:999px;background:transparent;color:inherit;cursor:pointer}
 .dla-btn{padding:6px 12px;font-size:12.5px;border-radius:999px}
 .dla-btn[disabled]{opacity:.45;cursor:default}
 .dla-main{background:var(--dla-ink);color:var(--dla-on);font-weight:600;font-size:14px;padding:9px 26px;letter-spacing:.06em}
@@ -585,6 +655,8 @@ export function activate(api) {
   return () => {
     window.removeEventListener('message', onMsg);
     window.removeEventListener('keydown', onKey);
+    document.removeEventListener('pointerdown', onPressDown, true);
+    document.removeEventListener('click', onQrClick, true);
     if (job) job.ac.abort();
     if (ov) ov.remove();
     ov = bodyEl = null;
