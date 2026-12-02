@@ -5,7 +5,7 @@
 export const manifest = {
   id: 'dl-aside',
   name: '곁방',
-  version: '0.3.0',
+  version: '0.4.0',
   author: 'romantic-lamb',
   description: 'OOC·QR 요청을 본편 채팅 밖에서 따로 돌리고 결과를 보관해요. 골라 둔 QR은 본편에서 눌러도 곁방으로 빠져요. RP 프리셋 선택, HTML 결과, 번역 지원. /aside 로 열어요.',
 };
@@ -370,6 +370,59 @@ export function activate(api) {
   document.addEventListener('pointerdown', onPressDown, true);
   document.addEventListener('click', onQrClick, true);
 
+  // ───────── 이미 본편에 남은 QR·OOC를 곁방으로 옮기기 (메시지 메뉴)
+  // 답변과 바로 앞의 내 요청을 한 묶음으로 보관함에 넣고, 본편에서는 드림랜드의 /cut 으로 지운다.
+  async function moveOut(m) {
+    await ready;
+    const now = api.chat.current();
+    const chat = now && now.chat, msgs = (now && now.msgs) || [];
+    const at = msgs.indexOf(m);
+    if (!chat || at < 0) return toast('메시지를 찾지 못했어요.', 'err');
+    if (now.busy) return toast('답변을 받는 중에는 옮길 수 없어요.', 'err');
+    let ask = null, ans = null;
+    if (m.role === 'user') { ask = m; if (msgs[at + 1] && msgs[at + 1].role !== 'user') ans = msgs[at + 1]; }
+    else { ans = m; if (msgs[at - 1] && msgs[at - 1].role === 'user') ask = msgs[at - 1]; }
+    if (!ans) return toast('옮길 답변이 없어요. 답변이 달린 메시지에서 눌러 주세요.', 'err');
+    const gone = [ask, ans].filter(Boolean);
+    const req = ask ? textOf(ask).trim() : '';
+    const line = ask ? `이 답변과 바로 앞의 요청 “${cut(req, 40)}”을` : '이 답변을';
+    if (!window.confirm(`${line} 곁방 보관함으로 옮기고 본편에서 지울까요?\n\n본편에서 지운 메시지는 되돌릴 수 없어요.`)) return;
+    const c = cur();
+    let label = '';
+    if (req) { // 어느 QR로 보낸 글인지 알 수 있으면 그 이름을 붙인다
+      const ctx = { user: (c.persona && c.persona.name) || 'User', char: (c.char && c.char.name) || '', chat, vars: chat.vars || {} };
+      for (const set of qrRaw(chat, true)) for (const i of set.items || []) {
+        if (label || !i.text || !i.label) continue;
+        const q = qrText(i);
+        if (q.ok && (q.text === req || macro(q.text, ctx).trim() === req)) label = i.label;
+      }
+    }
+    const vers = (ans.swipes || []).filter((x) => x && String(x.text || '').trim()).map((x) => {
+      const v = { text: x.text, at: x.ts || ans.ts || Date.now(), model: x.model || '' };
+      if (x.tr) { v.tr = x.tr; v.showTr = !!x.showTr; }
+      return v;
+    });
+    if (!vers.length) return toast('빈 답변이라 옮기지 않았어요.', 'err');
+    const shown = (ans.swipes || [])[ans.sw];
+    const it = {
+      id: uid(), chatId: chat.id, chatName: chatName(chat), charName: ans.name || (c.char && c.char.name) || '',
+      label, req: req || '(본편에서 옮긴 답변)', preset: '본편에서 옮김', vers, cur: Math.max(0, vers.findIndex((v) => shown && v.text === shown.text)), fav: false, at: Date.now(),
+    };
+    items.unshift(it);
+    await saveItems(); // 먼저 보관하고, 그다음에 지운다
+    const idx = gone.map((x) => msgs.indexOf(x)).filter((i) => i >= 0);
+    let typed = '';
+    try { typed = api.chat.getInput() || ''; } catch (e) { typed = ''; }
+    try { await api.chat.send(`/cut ${idx.join(' ')}`); } catch (e) { console.error('[곁방]', e); }
+    try { if (typed) api.chat.setInput(typed); } catch (e) { /* 무시 */ }
+    const left = api.chat.current().msgs || [];
+    const id = it.id;
+    const see = el('button.dla-toastbtn', { type: 'button', onclick: () => { viewing = id; open('box'); } }, '보기');
+    if (gone.some((x) => left.includes(x))) toast(el('span', {}, '보관함에는 넣었지만 본편에서 지우지 못했어요. 메시지 메뉴에서 직접 지워 주세요. ', see), 'err');
+    else toast(el('span', {}, `곁방으로 옮겼어요${gone.length > 1 ? ' (요청 + 답변)' : ''}. `, see), 'ok');
+    paint();
+  }
+
   // ───────── 화면
   function open(next) {
     if (next) tab = next;
@@ -634,6 +687,7 @@ export function activate(api) {
 `);
 
   api.command('aside', { help: '곁방 열기. 뒤에 요청을 적으면 바로 돌려요. 예: /aside 지금 속마음 알려줘', run: (arg) => { open('run'); if (arg && String(arg).trim()) run(arg, ''); } });
+  try { api.messageAction({ id: 'dl-aside-move', label: '곁방으로 빼기', icon: 'panel', run: (m) => moveOut(m) }); } catch (e) { console.warn('[곁방] 메시지 메뉴 등록 실패', e); }
   try { api.composerAction({ id: 'dl-aside-open', label: '곁방', icon: 'panel', run: () => open('run') }); } catch (e) { console.warn('[곁방] 입력창 버튼 등록 실패', e); }
   try {
     api.panel({
