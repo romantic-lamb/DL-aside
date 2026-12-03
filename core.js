@@ -5,7 +5,7 @@
 export const manifest = {
   id: 'dl-aside',
   name: '곁방',
-  version: '0.4.0',
+  version: '0.4.1',
   author: 'romantic-lamb',
   description: 'OOC·QR 요청을 본편 채팅 밖에서 따로 돌리고 결과를 보관해요. 골라 둔 QR은 본편에서 눌러도 곁방으로 빠져요. RP 프리셋 선택, HTML 결과, 번역 지원. /aside 로 열어요.',
 };
@@ -24,11 +24,21 @@ const DEF_OPT = {
   presetByChat: {},
   connByChat: {},
   lang: '',         // 출력 언어 ('' = 지정 안 함)
+  len: 'mid',       // 출력 길이: short | mid | long | custom
+  lenCustom: 3000,  // '직접'일 때 최대 토큰
   look: 'auto',     // 색: auto | paper | night   // 채팅별로 고른 연결 (없으면 채팅방 연결)
 };
 
 const TR_SYSTEM = 'You are a professional literary translator. Output only the translation, with no preface or notes. Keep every HTML tag, attribute, CSS, script and Markdown marker exactly as it is and translate only the human-readable text.';
 const TR_FALLBACK = 'Translate the text inside <text> into {{language}}. Keep the tone, forms of address and line breaks.\n\n<text>\n{{prompt}}\n</text>';
+
+// 출력 길이: 최대 토큰과 함께 분량 지시문도 넣는다 (토큰만 줄이면 글이 중간에 끊긴다)
+const LENS = {
+  short: { name: '짧게', tokens: 2000, hint: 'Keep the answer short and to the point — a few short paragraphs at most.' },
+  mid: { name: '보통', tokens: 0, hint: '' },
+  long: { name: '길게', tokens: 8000, hint: 'Write at length, with rich and unhurried detail.' },
+  custom: { name: '직접', tokens: 0, hint: '' },
+};
 
 export function activate(api) {
   const S = api.data;
@@ -160,11 +170,18 @@ export function activate(api) {
     if (opt.after && after.length) parts.push(after.join('\n\n'));
     const lang = String(opt.lang || '').trim();
     const langLine = lang ? `\n\n[Output language: write the whole answer in ${lang}. If the answer contains HTML/CSS/code, keep the code as it is and write only the visible text in ${lang}.]` : '';
-    parts.push(`${mx(opt.head)}\n\n<request>\n${mx(request)}\n</request>${langLine}`.trim());
+    const lenHint = (LENS[opt.len] || LENS.mid).hint;
+    const lenLine = lenHint ? `\n\n[Length: ${lenHint}]` : '';
+    parts.push(`${mx(opt.head)}\n\n<request>\n${mx(request)}\n</request>${lenLine}${langLine}`.trim());
     return { system: before.join('\n\n') || `You are ${ch.name || 'the character'}'s author.`, user: parts.join('\n\n'), count: hist.length, skipped, c };
   }
 
   // ───────── 실행
+  function maxOut() {
+    const l = LENS[opt.len] || LENS.mid;
+    const t = opt.len === 'custom' ? Number(opt.lenCustom) : l.tokens || Number(opt.maxTokens);
+    return Math.max(256, t || 4000);
+  }
   function presetFor(chat) {
     const id = chat && opt.presetByChat[chat.id];
     let p = id ? S.get('presets', id) : null;
@@ -191,7 +208,7 @@ export function activate(api) {
       const temp = preset.params && preset.params.temperature;
       const conn = connFor(built.c.chat);
       const text = await api.ai.quick(built.system, built.user, {
-        maxTokens: Math.max(256, Number(opt.maxTokens) || 4000), signal: ac.signal,
+        maxTokens: maxOut(), signal: ac.signal,
         conn, temp: temp == null ? undefined : temp,
       });
       if (!text) throw new Error('빈 응답이 왔어요.');
@@ -503,12 +520,18 @@ export function activate(api) {
     const bar = job && !(it && job.itemId === it.id) // 보고 있는 결과의 작업이면 결과 쪽에 상태를 띄운다
       ? statusBar()
       : el('div.dla-row', {}, el('button.dla-btn.dla-main', { type: 'button', disabled: !!job, onclick: () => go(ta.value, '') }, '돌리기'));
+    const lenNum = el('input.dla-in.dla-num.dla-lennum', { type: 'number', min: '256', step: '100', 'aria-label': '최대 토큰', value: String(opt.lenCustom || 3000), onchange: () => { opt.lenCustom = Math.max(256, parseInt(lenNum.value, 10) || 3000); saveOpt(); paint(); } });
+    const lenRow = el('div.dla-row.dla-len', {},
+      el('span.dla-lenlab', {}, '길이'),
+      Object.entries(LENS).map(([k, v]) => el('button.dla-chip' + ((opt.len || 'mid') === k ? '.on' : ''), { type: 'button', 'aria-pressed': String((opt.len || 'mid') === k), onclick: () => { opt.len = k; saveOpt(); paint(); } }, v.name)),
+      opt.len === 'custom' ? lenNum : null,
+      el('span.dla-lentok', {}, `최대 ${maxOut().toLocaleString()} 토큰`));
     return [
       box('무엇으로 돌릴까',
         el('div.dla-row', {}, el('label.dla-lab', {}, '프리셋', sel), el('label.dla-lab.dla-narrow', {}, '대화 수', num)),
         el('label.dla-lab', {}, '연결', csel)),
       box('QR', sets.length ? sets : el('p.dla-hint', {}, '이 채팅에 켜진 QR이 없어요. 설정에서 “모든 QR 세트 보기”를 켤 수 있어요.')),
-      box('요청', ta, bar),
+      box('요청', ta, lenRow, bar),
       it ? viewItem(it) : null,
     ];
   }
@@ -604,7 +627,8 @@ export function activate(api) {
       box('출력',
         el('label.dla-lab', {}, '출력 언어', lang, el('datalist', { id: 'dla-langs' }, ['한국어', 'English', '日本語', '中文'].map((v) => el('option', { value: v })))),
         el('p.dla-hint', {}, '비워 두면 언어를 따로 지시하지 않아요. 목록에 없는 언어는 직접 적어도 돼요.'),
-        el('label.dla-lab', {}, '최대 응답 토큰', mt)),
+        el('label.dla-lab', {}, '길이 “보통”의 최대 토큰', mt),
+        el('p.dla-hint', {}, '짧게는 2,000, 길게는 8,000 토큰이고 분량 지시문이 함께 들어가요. 추론 모델은 생각에도 토큰을 쓰니, 글이 끊기면 “직접”으로 더 크게 잡아 주세요.')),
       box('모양', el('label.dla-lab', {}, '색', look)),
       box('알아둘 것',
         el('p.dla-hint', {}, '번역은 드림랜드 번역 설정(언어·지시문·번역용 연결)을 그대로 써요. 프리셋의 조건부 블록은 넣지 못하고, 온도 말고 다른 샘플링 값은 지금 켜진 프리셋 값을 따라요.'),
@@ -643,6 +667,9 @@ export function activate(api) {
 .dla-row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 .dla-lab{display:flex;flex-direction:column;gap:5px;font:600 11px var(--dla-mono);letter-spacing:.08em;color:var(--dla-ink);flex:1;min-width:0}
 .dla-narrow{flex:0 0 84px}
+.dla-lenlab{font:600 11px var(--dla-mono);letter-spacing:.08em;color:var(--dla-ink)}
+.dla-in.dla-lennum{width:92px;flex:none;padding:5px 8px;font-size:14px}
+.dla-lentok{font:11px var(--dla-mono);color:var(--dla-fg);opacity:.65;margin-left:auto}
 .dla-in{font:inherit;font-family:var(--dla-font,inherit);font-size:15px;font-weight:400;letter-spacing:0;color:var(--dla-fg);opacity:1;background:var(--dla-bg);border:1px solid var(--dla-ink);border-radius:0;padding:8px 9px;width:100%;min-width:0;outline:none}
 .dla-in:focus{box-shadow:inset 0 0 0 1px var(--dla-ink)}
 .dla-in option{color:#1b2a5c;background:#faf5e6}
