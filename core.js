@@ -5,7 +5,7 @@
 export const manifest = {
   id: 'dl-aside',
   name: '곁방',
-  version: '0.4.1',
+  version: '0.4.2',
   author: 'romantic-lamb',
   description: 'OOC·QR 요청을 본편 채팅 밖에서 따로 돌리고 결과를 보관해요. 골라 둔 QR은 본편에서 눌러도 곁방으로 빠져요. RP 프리셋 선택, HTML 결과, 번역 지원. /aside 로 열어요.',
 };
@@ -521,6 +521,13 @@ export function activate(api) {
       ? statusBar()
       : el('div.dla-row', {}, el('button.dla-btn.dla-main', { type: 'button', disabled: !!job, onclick: () => go(ta.value, '') }, '돌리기'));
     const lenNum = el('input.dla-in.dla-num.dla-lennum', { type: 'number', min: '256', step: '100', 'aria-label': '최대 토큰', value: String(opt.lenCustom || 3000), onchange: () => { opt.lenCustom = Math.max(256, parseInt(lenNum.value, 10) || 3000); saveOpt(); paint(); } });
+    // 출력 언어: 누르면 켜지고, 켜진 걸 다시 누르면 꺼진다(지정 안 함)
+    const LANGS = [['한국어', '한글'], ['English', '영어'], ['中文', '중국어'], ['日本語', '일본어']];
+    const curLang = String(opt.lang || '').trim();
+    const langRow = el('div.dla-row.dla-len', {},
+      el('span.dla-lenlab', {}, '언어'),
+      LANGS.map(([v, name]) => el('button.dla-chip' + (curLang === v ? '.on' : ''), { type: 'button', 'aria-pressed': String(curLang === v), onclick: () => { opt.lang = curLang === v ? '' : v; saveOpt(); paint(); } }, name)),
+      el('span.dla-lentok', {}, curLang ? (LANGS.some(([v]) => v === curLang) ? '' : curLang) : '지정 안 함'));
     const lenRow = el('div.dla-row.dla-len', {},
       el('span.dla-lenlab', {}, '길이'),
       Object.entries(LENS).map(([k, v]) => el('button.dla-chip' + ((opt.len || 'mid') === k ? '.on' : ''), { type: 'button', 'aria-pressed': String((opt.len || 'mid') === k), onclick: () => { opt.len = k; saveOpt(); paint(); } }, v.name)),
@@ -531,7 +538,7 @@ export function activate(api) {
         el('div.dla-row', {}, el('label.dla-lab', {}, '프리셋', sel), el('label.dla-lab.dla-narrow', {}, '대화 수', num)),
         el('label.dla-lab', {}, '연결', csel)),
       box('QR', sets.length ? sets : el('p.dla-hint', {}, '이 채팅에 켜진 QR이 없어요. 설정에서 “모든 QR 세트 보기”를 켤 수 있어요.')),
-      box('요청', ta, lenRow, bar),
+      box('요청', ta, langRow, lenRow, bar),
       it ? viewItem(it) : null,
     ];
   }
@@ -626,7 +633,7 @@ export function activate(api) {
         el('label.dla-lab', {}, '요청 앞머리', head)),
       box('출력',
         el('label.dla-lab', {}, '출력 언어', lang, el('datalist', { id: 'dla-langs' }, ['한국어', 'English', '日本語', '中文'].map((v) => el('option', { value: v })))),
-        el('p.dla-hint', {}, '비워 두면 언어를 따로 지시하지 않아요. 목록에 없는 언어는 직접 적어도 돼요.'),
+        el('p.dla-hint', {}, '돌리기 탭의 언어 버튼과 같은 값이에요. 버튼에 없는 언어는 여기에 직접 적으면 돼요. 비워 두면 언어를 따로 지시하지 않아요.'),
         el('label.dla-lab', {}, '길이 “보통”의 최대 토큰', mt),
         el('p.dla-hint', {}, '짧게는 2,000, 길게는 8,000 토큰이고 분량 지시문이 함께 들어가요. 추론 모델은 생각에도 토큰을 쓰니, 글이 끊기면 “직접”으로 더 크게 잡아 주세요.')),
       box('모양', el('label.dla-lab', {}, '색', look)),
