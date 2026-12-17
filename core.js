@@ -5,7 +5,7 @@
 export const manifest = {
   id: 'dl-aside',
   name: '곁방',
-  version: '0.6.1',
+  version: '0.6.2',
   author: 'romantic-lamb',
   description: 'OOC·QR 요청을 본편 채팅 밖에서 따로 돌리고 결과를 보관해요. 골라 둔 QR은 본편에서 눌러도 곁방으로 빠져요. RP 프리셋 선택, HTML 결과, 번역 지원. /aside 로 열어요.',
 };
@@ -165,7 +165,11 @@ function unfence(text) {
   return out.join('\n');
 }
 
-const CONT = '[CONTINUE: The text inside <answer_so_far> is your own answer to the request above. It was cut off before it was finished. Write only what comes next, starting exactly at the point where it stops, even in the middle of a sentence or of code. Keep the same language, style, format and markup. Do not repeat anything already written, do not restart, and add no preface, note or new code fence. Carry the answer through to its end.]';
+const CONT = '[CONTINUE: The text inside <answer_so_far> is your own answer to the request above. It was cut off before it was finished. Write only what comes next, starting exactly at the point where it stops, even in the middle of a sentence or of code. Keep the same language, style, format and markup. Do not repeat anything already written, do not restart, and add no preface, note or new code fence. Keep the same pace and level of detail as before: do not summarize or rush to wrap up because the text so far is already long.]';
+// 이미 끝맺은 답변을 더 쓸 때: "끝까지 써라"라고 하면 짧은 맺음말만 나온다
+const MORE = '[CONTINUE: The text inside <answer_so_far> is your own finished answer to the request above. The reader wants much more of it. Write a substantial new part that follows on from its last line: new scenes, events and dialogue, or new sections, as fits the kind of answer. Length limits or an ending asked for in the request were already met by the earlier part; do not let them shorten this one. Make it as long and as detailed as a full answer of its own, at the same pace as before. Keep the same language, style, format and markup. Do not repeat, summarize or restart what is already written, do not write an epilogue, and add no preface or note.]';
+/** 문장 중간에서 끝났나 (끊김 표시가 없던 예전 답변도 알아본다) */
+const isOpen = (t) => !/[.!?。！？…~”’"'」』）)\]}>*`]\s*$/.test(t);
 
 /** fn 이 도는 동안, 본문에 tail 이 든 모델 요청만 스트리밍으로 바꿔 보낸다. info 에 받은 양과 끊김을 적는다 */
 async function withStream(tail, info, onText, fn) {
@@ -388,7 +392,8 @@ export function activate(api) {
     if (!request) return toast('요청을 적어 주세요.', 'err');
     let built, preset;
     try { preset = presetFor(cur().chat); built = build(request, preset); } catch (e) { return toast(e.message, 'err'); }
-    if (from) built.user += `\n\n<answer_so_far>\n${from.text}\n</answer_so_far>\n\n${CONT}`;
+    const unfinished = !!from && (!!from.cut || isOpen(from.text));
+    if (from) built.user += `\n\n<answer_so_far>\n${from.text}\n</answer_so_far>\n\n${unfinished ? CONT : MORE}`;
     const ac = new AbortController();
     job = { ac, label: label || cut(request, 24), kind: 'gen', itemId: into ? into.id : null, cont: !!from };
     setFail(null);
@@ -402,9 +407,11 @@ export function activate(api) {
         conn, temp: temp == null ? undefined : temp,
       }));
       if (!text) throw new Error('빈 응답이 왔어요.');
-      if (from) text = joinText(from.text, text, from.trail || info.lead || '');
+      const added = from ? text.length : 0;
+      if (from) text = joinText(from.text, text, unfinished ? from.trail || info.lead || '' : '\n\n');
       const ver = { text, at: Date.now(), model: (conn && conn.model) || '', cut: info.cut || info.stop || undefined };
       if (ver.cut && info.trail) ver.trail = info.trail;
+      if (added) ver.added = added;
       let it = into;
       if (it) { it.vers.push(ver); it.cur = it.vers.length - 1; }
       else {
@@ -782,7 +789,7 @@ export function activate(api) {
       `${it.cur + 1}/${it.vers.length}`,
       b('›', () => { it.cur = (it.cur + 1) % it.vers.length; saveItems(); paint(); })) : null;
     return box(it.label || cut(it.req, 28),
-      el('div.dla-meta', {}, el('span', {}, [it.charName || it.chatName, when(ver.at), it.preset, ver.model].filter(Boolean).join(' · '))),
+      el('div.dla-meta', {}, el('span', {}, [it.charName || it.chatName, when(ver.at), it.preset, ver.model, `${ver.text.length.toLocaleString()}자${ver.added ? ` (이어 쓴 분량 ${ver.added.toLocaleString()}자)` : ''}`].filter(Boolean).join(' · '))),
       el('details.dla-req', {}, el('summary', {}, '요청 보기'), el('pre', {}, it.req)),
       renderText(text, it.html),
       ver.cut && !mine ? el('div.dla-cut', {}, el('span', {}, `여기서 끊겼어요 · ${ver.cut}`), b('이어쓰기', () => goOn(it), '.dla-main')) : null,
