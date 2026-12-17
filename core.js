@@ -5,7 +5,7 @@
 export const manifest = {
   id: 'dl-aside',
   name: '곁방',
-  version: '0.4.2',
+  version: '0.5.0',
   author: 'romantic-lamb',
   description: 'OOC·QR 요청을 본편 채팅 밖에서 따로 돌리고 결과를 보관해요. 골라 둔 QR은 본편에서 눌러도 곁방으로 빠져요. RP 프리셋 선택, HTML 결과, 번역 지원. /aside 로 열어요.',
 };
@@ -40,19 +40,153 @@ const LENS = {
   custom: { name: '직접', tokens: 0, hint: '' },
 };
 
+// ───────── 스트리밍으로 받기
+// 드림랜드의 api.ai.quick 은 답을 다 쓴 뒤 한꺼번에 받는다. 5분 동안 아무 글도 안 오면 드림랜드 서버가 연결을 끊어서 긴 답변이 사라진다.
+// 그래서 곁방이 보낸 요청만 골라 스트리밍으로 바꿔 보내고, 온 조각을 모아 드림랜드가 기다리던 꼴(JSON)로 돌려준다.
+
+/** 요청 본문을 스트리밍용으로 바꾼다. 모르는 꼴이면 null (그대로 보낸다) */
+function toStream(url, body) {
+  if (!body || typeof body !== 'object') return null;
+  if (Array.isArray(body.contents)) {
+    if (!/:generateContent(\?|$)/.test(url)) return null;
+    return { kind: 'gem', url: url.replace(/:generateContent(\?|$)/, (_, q) => ':streamGenerateContent?alt=sse' + (q ? '&' : '')).replace(/&$/, ''), body };
+  }
+  if (!Array.isArray(body.messages) || body.stream === true) return null;
+  if (/:rawPredict$/.test(url)) return { kind: 'anth', url: url.replace(/:rawPredict$/, ':streamRawPredict'), body: { ...body, stream: true } };
+  if (/\/messages(\?|$)/.test(url)) return { kind: 'anth', url, body: { ...body, stream: true } };
+  if (/\/chat\/completions(\?|$)/.test(url)) return { kind: 'oai', url, body: { ...body, stream: true } };
+  return null;
+}
+
+/** 스트리밍 조각을 모은다. 중간에 끊기면 받은 데까지와 cut 을 돌려준다 */
+async function collect(res, kind, onText) {
+  const out = { text: '', think: '', finish: '', usage: undefined, block: undefined, err: '', cut: false, why: '' };
+  let over = false;
+  const str = (v) => (typeof v === 'string' ? v : Array.isArray(v) ? v.map((x) => (x && x.text) || '').join('') : '');
+  const eat = (data) => {
+    if (data === '[DONE]') { over = true; return; }
+    let j; try { j = JSON.parse(data); } catch (e) { return; }
+    if (Array.isArray(j)) j = j[0] || {};
+    if (j.error) { out.err = (typeof j.error === 'string' ? j.error : j.error.message) || JSON.stringify(j.error); return; }
+    if (kind === 'oai') {
+      const c = (j.choices || [])[0] || {}, d = c.delta || c.message || {};
+      out.text += str(d.content); out.think += str(d.reasoning_content || d.reasoning || d.reasoning_text);
+      if (c.finish_reason) { out.finish = c.finish_reason; over = true; }
+      if (j.usage) out.usage = j.usage;
+    } else if (kind === 'gem') {
+      const c = (j.candidates || [])[0] || {};
+      for (const p of (c.content && c.content.parts) || []) { if (p.thought) out.think += p.text || ''; else out.text += p.text || ''; }
+      if (c.finishReason) { out.finish = c.finishReason; over = true; }
+      if (j.promptFeedback && j.promptFeedback.blockReason) { out.block = j.promptFeedback; over = true; }
+      if (j.usageMetadata) out.usage = j.usageMetadata;
+    } else {
+      const d = j.delta || {};
+      if (j.type === 'content_block_delta') { out.text += d.text || ''; out.think += d.thinking || ''; }
+      if (j.type === 'message_start' && j.message) out.usage = j.message.usage;
+      if (j.type === 'message_delta') { if (d.stop_reason) { out.finish = d.stop_reason; over = true; } if (j.usage) out.usage = { ...(out.usage || {}), ...j.usage }; }
+      if (j.type === 'message_stop') over = true;
+    }
+  };
+  const reader = res.body.getReader(), dec = new TextDecoder();
+  let buf = '', data = [];
+  const line = (l) => {
+    if (l.startsWith('data:')) data.push(l.slice(5).replace(/^ /, ''));
+    else if (l === '' && data.length) { eat(data.join('\n')); data = []; }
+  };
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      buf += done ? dec.decode() : dec.decode(value, { stream: true });
+      const ls = buf.split(/\r?\n/); buf = ls.pop();
+      ls.forEach(line);
+      onText(out);
+      if (done) break;
+    }
+    line(buf); line('');
+  } catch (e) {
+    if (e && e.name === 'AbortError') throw e;
+    out.why = (e && e.message) || String(e);
+  }
+  out.cut = !over || !!out.err;
+  return out;
+}
+
+/** 모은 답을 스트리밍이 아닐 때의 응답 꼴로 */
+function toJson(kind, o) {
+  if (kind === 'oai') return { choices: [{ message: { role: 'assistant', content: o.text, reasoning_content: o.think || undefined }, finish_reason: o.finish || 'stop' }], usage: o.usage };
+  if (kind === 'gem') return { candidates: [{ content: { role: 'model', parts: [...(o.think ? [{ text: o.think, thought: true }] : []), { text: o.text }] }, finishReason: o.finish || undefined }], promptFeedback: o.block, usageMetadata: o.usage };
+  return { content: [...(o.think ? [{ type: 'thinking', thinking: o.think }] : []), { type: 'text', text: o.text }], stop_reason: o.finish || 'end_turn', usage: o.usage };
+}
+
+/** fn 이 도는 동안, 본문에 tail 이 든 모델 요청만 스트리밍으로 바꿔 보낸다. info 에 받은 양과 끊김을 적는다 */
+async function withStream(tail, info, onText, fn) {
+  const prev = window.fetch;
+  const key = JSON.stringify(String(tail).trim().slice(-160)).slice(1, -1);
+  let on = true;
+  const mine = async (input, init) => {
+    let req = null, proxied = false, st = null;
+    try {
+      if (on && typeof input === 'string' && init && typeof init.body === 'string' && String(init.method || '').toUpperCase() === 'POST') {
+        proxied = input === '/api/proxy';
+        if (proxied || /^https?:\/\//i.test(input)) {
+          const j = JSON.parse(init.body);
+          const url = proxied ? j.url : input, inner = proxied ? (typeof j.body === 'string' ? JSON.parse(j.body) : j.body) : j;
+          if (typeof url === 'string' && JSON.stringify(inner || '').includes(key)) { st = toStream(url, inner); req = j; }
+        }
+      }
+    } catch (e) { st = null; }
+    if (!st) return prev.call(window, input, init);
+    const res = proxied
+      ? await prev.call(window, input, { ...init, body: JSON.stringify({ ...req, url: st.url, body: typeof req.body === 'string' ? JSON.stringify(st.body) : st.body }) })
+      : await prev.call(window, st.url, { ...init, body: JSON.stringify(st.body) });
+    if (!res.ok) { // 스트리밍을 안 받는 곳이면 원래대로 한 번 더
+      if ([400, 404, 405, 422].includes(res.status) && /stream/i.test(await res.clone().text().catch(() => ''))) return prev.call(window, input, init);
+      return res;
+    }
+    if (!res.body || !/event-stream/i.test(res.headers.get('content-type') || '')) return res;
+    info.err = ''; info.cut = '';
+    const o = await collect(res, st.kind, (x) => onText(x));
+    if (init.signal && init.signal.aborted) throw new DOMException('The operation was aborted.', 'AbortError');
+    if (o.cut) {
+      const why = o.err || o.why || '모델 쪽 연결이 답변을 끝내기 전에 끊겼어요';
+      if (!o.text.trim()) { info.err = why; return new Response(JSON.stringify({ error: { message: why } }), { status: 424, headers: { 'Content-Type': 'application/json' } }); }
+      info.cut = why;
+    }
+    return new Response(JSON.stringify(toJson(st.kind, o)), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  };
+  window.fetch = mine;
+  try { return await fn(); } finally { on = false; if (window.fetch === mine) window.fetch = prev; }
+}
+
 export function activate(api) {
   const S = api.data;
   let opt = { ...DEF_OPT };
   let items = [];
-  let ov = null, bodyEl = null, tab = 'run', viewing = null, job = null, draft = '';
+  let ov = null, bodyEl = null, tab = 'run', viewing = null, job = null, draft = '', fail = null;
   const frames = new Map(); // contentWindow → { el, html }
 
   const ready = (async () => {
     opt = { ...DEF_OPT, ...((await api.store.get('opt', null)) || {}) };
     items = (await api.store.get('items', [])) || [];
+    fail = (await api.store.get('fail', null)) || null;
   })();
   const saveOpt = () => api.store.set('opt', opt);
   const saveItems = () => api.store.set('items', items);
+
+  /** 실패 이유를 창에 남겨 둔다 (알림은 금방 사라진다) */
+  function setFail(f) { fail = f; Promise.resolve(api.store.set('fail', f)).catch(() => {}); }
+  function failed(e, info, f) {
+    console.error('[곁방]', e);
+    const msg = info.err || (e && e.message) || String(e);
+    setFail({ ...f, msg, at: Date.now() });
+    toast((f.kind === 'tr' ? '번역 실패: ' : '실패: ') + msg, 'err');
+  }
+  /** 받는 중인 글자 수를 상태 줄에만 고쳐 쓴다 */
+  function progress(j, o) {
+    if (job !== j) return;
+    j.got = o.text.length; j.think = !!o.think;
+    if (ov) for (const n of ov.querySelectorAll('.dla-spin')) n.textContent = jobText();
+  }
 
   // ───────── 작은 도구들
   function el(tag, attrs, ...kids) {
@@ -203,32 +337,35 @@ export function activate(api) {
     try { preset = presetFor(cur().chat); built = build(request, preset); } catch (e) { return toast(e.message, 'err'); }
     const ac = new AbortController();
     job = { ac, label: label || cut(request, 24), kind: 'gen', itemId: into ? into.id : null };
+    setFail(null);
+    const mineJob = job, info = {};
     paint();
     try {
       const temp = preset.params && preset.params.temperature;
       const conn = connFor(built.c.chat);
-      const text = await api.ai.quick(built.system, built.user, {
+      const text = await withStream(built.user, info, (o) => progress(mineJob, o), () => api.ai.quick(built.system, built.user, {
         maxTokens: maxOut(), signal: ac.signal,
         conn, temp: temp == null ? undefined : temp,
-      });
+      }));
       if (!text) throw new Error('빈 응답이 왔어요.');
       let it = into;
-      if (it) { it.vers.push({ text, at: Date.now(), model: (conn && conn.model) || '' }); it.cur = it.vers.length - 1; }
+      if (it) { it.vers.push({ text, at: Date.now(), model: (conn && conn.model) || '', cut: info.cut || undefined }); it.cur = it.vers.length - 1; }
       else {
         it = {
           id: uid(), chatId: built.c.chat.id, chatName: chatName(built.c.chat), charName: (built.c.char && built.c.char.name) || '',
-          label: label || '', req: request, preset: preset.name, vers: [{ text, at: Date.now(), model: (conn && conn.model) || '' }], cur: 0, fav: false, at: Date.now(),
+          label: label || '', req: request, preset: preset.name, vers: [{ text, at: Date.now(), model: (conn && conn.model) || '', cut: info.cut || undefined }], cur: 0, fav: false, at: Date.now(),
         };
         items.unshift(it);
       }
       await saveItems();
       viewing = it.id; draft = '';
+      if (info.cut) toast('답변이 중간에 끊겨서 받은 데까지만 보관했어요.', 'err');
       if (!ov || ov.hidden) {
         const id = it.id;
         toast(el('span', {}, `곁방: “${job.label}” 완성 `, el('button.dla-toastbtn', { type: 'button', onclick: () => { viewing = id; open('box'); } }, '보기')), 'ok');
       }
     } catch (e) {
-      if (e && e.name !== 'AbortError') { console.error('[곁방]', e); toast('실패: ' + (e.message || e), 'err'); }
+      if (e && e.name !== 'AbortError') failed(e, info, { kind: 'gen', label: mineJob.label, name: label || '', req: request, chatId: built.c.chat.id, itemId: into ? into.id : null });
     } finally { job = null; paint(); }
   }
 
@@ -257,11 +394,14 @@ export function activate(api) {
     try { conn = S.helperConn('translate', c.chat); } catch (e) { conn = null; }
     const ac = new AbortController();
     job = { ac, label: '번역', kind: 'tr', itemId: it.id };
+    setFail(null);
+    const mineJob = job, info = {};
     paint();
     try {
-      let out = await api.ai.quick(TR_SYSTEM, prompt, {
+      let out = await withStream(prompt, info, (o) => progress(mineJob, o), () => api.ai.quick(TR_SYSTEM, prompt, {
         maxTokens: Math.min(200000, Math.max(256, Number(tc.maxTokens) || 20000)), signal: ac.signal, conn: conn || undefined, temp: 0.3, lowThink: true,
-      });
+      }));
+      if (info.cut) throw new Error('번역이 중간에 끊겼어요: ' + info.cut);
       if (!tp || tp.filter !== false) { // 통째로 코드 펜스에 싸여 오면 벗긴다
         const m = out.match(/^```[\w-]*\n([\s\S]*?)\n```$/);
         if (m && !ver.text.trim().startsWith('```')) out = m[1];
@@ -270,7 +410,7 @@ export function activate(api) {
       ver.tr = out.trim(); ver.showTr = true;
       await saveItems();
     } catch (e) {
-      if (e && e.name !== 'AbortError') { console.error('[곁방]', e); toast('번역 실패: ' + (e.message || e), 'err'); }
+      if (e && e.name !== 'AbortError') failed(e, info, { kind: 'tr', label: it.label || cut(it.req, 24), itemId: it.id });
     } finally { job = null; paint(); }
   }
 
@@ -486,7 +626,7 @@ export function activate(api) {
       el('strong.dla-title', {}, '곁방', el('small', {}, 'ASIDE')),
       el('div.dla-tabs', {}, tabBtn('run', '돌리기'), tabBtn('box', `보관함 ${items.length || ''}`), tabBtn('opt', '설정')),
       el('button.dla-x', { type: 'button', title: '닫기', 'aria-label': '닫기', onclick: close }, '✕'));
-    const scroll = el('div.dla-scroll', {}, tab === 'run' ? viewRun() : tab === 'box' ? viewBox() : viewOpt());
+    const scroll = el('div.dla-scroll', {}, failBox(), tab === 'run' ? viewRun() : tab === 'box' ? viewBox() : viewOpt());
     bodyEl.replaceChildren(head, scroll);
     scroll.scrollTop = top;
   }
@@ -548,7 +688,20 @@ export function activate(api) {
     return el('section.dla-box', {}, el('div.dla-bar', {}, el('span', {}, title), el('span.dla-glyph', { 'aria-hidden': 'true' }, '✥')), el('div.dla-pad', {}, kids));
   }
 
-  const jobText = () => (job.kind === 'tr' ? '번역 중…' : `“${job.label}” 쓰는 중…`);
+  const jobText = () => (job.kind === 'tr' ? '번역 중…' : `“${job.label}” ${job.think && !job.got ? '생각하는 중…' : '쓰는 중…'}`) + (job.got ? ` ${job.got.toLocaleString()}자` : '');
+  function failBox() {
+    if (!fail) return null;
+    const f = fail, c = cur();
+    const info = `[곁방 ${manifest.version}] ${new Date(f.at).toLocaleString('ko-KR')}\n${f.kind === 'tr' ? '번역' : '돌리기'}: ${f.label}\n${f.msg}`;
+    const b = (label, fn) => el('button.dla-btn', { type: 'button', onclick: fn }, label);
+    return el('div.dla-fail', { role: 'alert' },
+      el('strong', {}, `${f.kind === 'tr' ? '번역 실패' : '실패'} · ${f.label} · ${when(f.at)}`),
+      el('pre', {}, f.msg),
+      el('div.dla-row', {},
+        b('오류 복사', async () => { try { await navigator.clipboard.writeText(info); toast('복사했어요.', 'ok'); } catch (e) { toast('복사하지 못했어요.', 'err'); } }),
+        f.kind === 'gen' && !job && c.chat && c.chat.id === f.chatId ? b('다시 돌리기', () => run(f.req, f.name, items.find((x) => x.id === f.itemId))) : null,
+        b('닫기', () => { setFail(null); paint(); })));
+  }
   function statusBar() {
     return el('div.dla-row.dla-status', { role: 'status' }, el('span.dla-dot'), el('span.dla-spin', {}, jobText()), el('button.dla-btn', { type: 'button', onclick: () => job && job.ac.abort() }, '중단'));
   }
@@ -565,6 +718,7 @@ export function activate(api) {
     return box(it.label || cut(it.req, 28),
       el('div.dla-meta', {}, el('span', {}, [it.charName || it.chatName, when(ver.at), it.preset, ver.model].filter(Boolean).join(' · '))),
       el('details.dla-req', {}, el('summary', {}, '요청 보기'), el('pre', {}, it.req)),
+      ver.cut ? el('p.dla-hint', {}, `중간에 끊긴 답변이에요 (${ver.cut})`) : null,
       renderText(text, it.html),
       mine ? statusBar() : null,
       el('div.dla-row.dla-acts', {},
@@ -695,6 +849,8 @@ export function activate(api) {
 .dla-main:active{background:var(--dla-ink);opacity:.85}
 .dla-spin{font-size:13px;flex:1;color:var(--dla-ink)}
 .dla-status{border:1px dashed var(--dla-ink);background:var(--dla-soft);padding:8px 10px}
+.dla-fail{border:1px solid #c0392b;background:var(--dla-card);color:var(--dla-fg);padding:10px;margin-bottom:10px;font-size:13px}
+.dla-fail pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:6px 0;font:inherit;user-select:text;-webkit-user-select:text}
 .dla-dot{width:8px;height:8px;background:var(--dla-ink);animation:dla-pulse 1s steps(2) infinite}
 @keyframes dla-pulse{50%{opacity:.15}}
 .dla-meta{font-size:13px;text-align:left;color:var(--dla-fg)}
