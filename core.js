@@ -5,7 +5,7 @@
 export const manifest = {
   id: 'dl-aside',
   name: '곁방',
-  version: '0.6.0',
+  version: '0.6.1',
   author: 'romantic-lamb',
   description: 'OOC·QR 요청을 본편 채팅 밖에서 따로 돌리고 결과를 보관해요. 골라 둔 QR은 본편에서 눌러도 곁방으로 빠져요. RP 프리셋 선택, HTML 결과, 번역 지원. /aside 로 열어요.',
 };
@@ -130,12 +130,39 @@ function stopNote(finish) {
 /** 이어 쓴 글을 앞 글에 붙인다: 되풀이한 부분과 다시 연 코드 펜스를 걷어 내고, 사라진 띄어쓰기를 살린다 */
 function joinText(head, more, gap) {
   const fences = (head.match(/^\s*```/gm) || []).length;
-  if (fences % 2) { const m = more.match(/^\s*```[\w-]*[ \t]*\n/); if (m) { more = more.slice(m[0].length); gap = gap || '\n'; } }
+  if (fences % 2) {
+    const m = more.match(/^\s*```([\w-]*)[ \t]*\n/);
+    // 이름 없는 ``` 는 앞의 코드를 닫는 것일 수 있다: 뒤에 짝이 있을 때만 다시 연 것으로 본다
+    if (m && (m[1] || (more.match(/^\s*```/gm) || []).length % 2 === 0)) { more = more.slice(m[0].length); gap = gap || '\n'; }
+  }
   for (let k = Math.min(600, head.length, more.length); k >= 6; k--) {
     if (head.endsWith(more.slice(0, k))) return head + more.slice(k);
   }
   if (gap) return head + gap + more;
   return head + (/[.!?…"”’*~)]$/.test(head) && !/^[\s.,!?…"”’*~)<]/.test(more) ? ' ' : '') + more;
+}
+
+/** 코드 블록에 통째로 싸여 온 소설 글이면 펜스만 벗긴다 (그대로 두면 코드처럼 한 줄로 길게 잘려 보인다). 상태창 · HTML · 코드는 그대로 둔다 */
+function unfence(text) {
+  const lines = String(text).split('\n'), out = [];
+  const isProse = (lang, body) => {
+    if (!/^(|text|txt|plaintext|plain|markdown|md|html|xml)$/i.test(lang)) return false;
+    const t = body.join('\n');
+    if (/<\/?[a-z][^>]*>/i.test(t)) return false;
+    const paras = body.filter((l) => l.trim().length >= 40 && !/[;{}]\s*$/.test(l.replace(/\{\{[^{}]*\}\}/g, '')));
+    return paras.length >= 2 && paras.join('').length > t.length * 0.5;
+  };
+  for (let i = 0; i < lines.length;) {
+    const m = lines[i].match(/^\s*(```+|~~~+)\s*(.*?)\s*$/);
+    if (!m) { out.push(lines[i++]); continue; }
+    const close = new RegExp('^\\s*' + m[1][0] + '{' + m[1].length + ',}\\s*$');
+    let j = i + 1;
+    while (j < lines.length && !close.test(lines[j])) j++;
+    const body = lines.slice(i + 1, j);
+    if (isProse(m[2], body)) out.push('', ...body, ''); else out.push(...lines.slice(i, j + 1));
+    i = j + 1;
+  }
+  return out.join('\n');
 }
 
 const CONT = '[CONTINUE: The text inside <answer_so_far> is your own answer to the request above. It was cut off before it was finished. Write only what comes next, starting exactly at the point where it stops, even in the middle of a sentence or of code. Keep the same language, style, format and markup. Do not repeat anything already written, do not restart, and add no preface, note or new code fence. Carry the answer through to its end.]';
@@ -478,6 +505,7 @@ export function activate(api) {
   function renderText(text, forceHtml) {
     const box = el('div.dla-out');
     if (forceHtml) { box.append(frame(text.replace(/^```[\w-]*\n|\n```\s*$/g, ''))); return box; }
+    text = unfence(text);
     let last = 0, any = false;
     const re = /```([\w-]*)\n([\s\S]*?)```/g;
     for (let m; (m = re.exec(text));) {
@@ -902,6 +930,10 @@ export function activate(api) {
 .dla-out{display:flex;flex-direction:column;gap:10px;border-top:1px solid var(--dla-ink);border-bottom:1px solid var(--dla-ink);padding:12px 0}
 .dla-prose{line-height:1.75;overflow-wrap:anywhere;color:var(--dla-fg)}
 .dla-prose img{max-width:100%}
+.dla-out{min-width:0}
+.dla-prose{min-width:0;max-width:100%}
+.dla-prose pre{max-width:100%;box-sizing:border-box;overflow-x:auto}
+.dla-prose pre,.dla-prose pre code{white-space:pre-wrap!important;overflow-wrap:anywhere}
 .dla-frame{width:100%;height:320px;border:1px solid var(--dla-ink);background:#fff}
 .dla-nav{display:inline-flex;align-items:center;gap:4px;font:11px var(--dla-mono);color:var(--dla-ink)}
 .dla-list{display:flex;flex-direction:column;gap:10px}
