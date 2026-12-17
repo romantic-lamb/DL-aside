@@ -5,7 +5,7 @@
 export const manifest = {
   id: 'dl-aside',
   name: '곁방',
-  version: '0.6.2',
+  version: '0.6.3',
   author: 'romantic-lamb',
   description: 'OOC·QR 요청을 본편 채팅 밖에서 따로 돌리고 결과를 보관해요. 골라 둔 QR은 본편에서 눌러도 곁방으로 빠져요. RP 프리셋 선택, HTML 결과, 번역 지원. /aside 로 열어요.',
 };
@@ -166,8 +166,8 @@ function unfence(text) {
 }
 
 const CONT = '[CONTINUE: The text inside <answer_so_far> is your own answer to the request above. It was cut off before it was finished. Write only what comes next, starting exactly at the point where it stops, even in the middle of a sentence or of code. Keep the same language, style, format and markup. Do not repeat anything already written, do not restart, and add no preface, note or new code fence. Keep the same pace and level of detail as before: do not summarize or rush to wrap up because the text so far is already long.]';
-// 이미 끝맺은 답변을 더 쓸 때: "끝까지 써라"라고 하면 짧은 맺음말만 나온다
-const MORE = '[CONTINUE: The text inside <answer_so_far> is your own finished answer to the request above. The reader wants much more of it. Write a substantial new part that follows on from its last line: new scenes, events and dialogue, or new sections, as fits the kind of answer. Length limits or an ending asked for in the request were already met by the earlier part; do not let them shorten this one. Make it as long and as detailed as a full answer of its own, at the same pace as before. Keep the same language, style, format and markup. Do not repeat, summarize or restart what is already written, do not write an epilogue, and add no preface or note.]';
+// 문장이 끝난 자리에서 이어 쓸 때: 끝난 것처럼 보여도 이야기가 덜 끝났을 수 있다
+const MORE = '[CONTINUE: The text inside <answer_so_far> is what you have written so far in answer to the request above. It is NOT complete, even if its last lines read like an ending. Check the request: if anything it asks for has not been written yet, or the story has not reached its conclusion, write that next. Otherwise carry on with new scenes, events and dialogue, or new sections, as fits the kind of answer. Follow on directly from the last line. Make this part as long and as detailed as a full answer of its own, at the same pace as before; do not let the length already written shorten it. Keep the same language, style, format and markup. Do not repeat, summarize or restart what is already written, do not skip ahead or rush to wrap up, and add no preface or note.]';
 /** 문장 중간에서 끝났나 (끊김 표시가 없던 예전 답변도 알아본다) */
 const isOpen = (t) => !/[.!?。！？…~”’"'」』）)\]}>*`]\s*$/.test(t);
 
