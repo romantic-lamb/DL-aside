@@ -5,7 +5,7 @@
 export const manifest = {
   id: 'dl-aside',
   name: '곁방',
-  version: '0.5.0',
+  version: '0.6.0',
   author: 'romantic-lamb',
   description: 'OOC·QR 요청을 본편 채팅 밖에서 따로 돌리고 결과를 보관해요. 골라 둔 QR은 본편에서 눌러도 곁방으로 빠져요. RP 프리셋 선택, HTML 결과, 번역 지원. /aside 로 열어요.',
 };
@@ -118,6 +118,28 @@ function toJson(kind, o) {
   return { content: [...(o.think ? [{ type: 'thinking', thinking: o.think }] : []), { type: 'text', text: o.text }], stop_reason: o.finish || 'end_turn', usage: o.usage };
 }
 
+/** 연결은 멀쩡한데 모델이 글을 다 쓰지 않고 멈춘 까닭 ('' = 제대로 끝남) */
+function stopNote(finish) {
+  const f = String(finish || '').toLowerCase();
+  if (!f || /^(stop|end_turn|stop_sequence|eos|tool_calls|tool_use|finish_reason_unspecified)$/.test(f)) return '';
+  if (/^(length|max_tokens|model_context_window_exceeded)$/.test(f)) return '최대 토큰에 닿아서 멈췄어요';
+  if (/safety|filter|prohibited|blocklist|spii|recitation|refusal/.test(f)) return `모델의 필터가 멈췄어요 (${finish})`;
+  return `모델이 중간에 멈췄어요 (${finish})`;
+}
+
+/** 이어 쓴 글을 앞 글에 붙인다: 되풀이한 부분과 다시 연 코드 펜스를 걷어 내고, 사라진 띄어쓰기를 살린다 */
+function joinText(head, more, gap) {
+  const fences = (head.match(/^\s*```/gm) || []).length;
+  if (fences % 2) { const m = more.match(/^\s*```[\w-]*[ \t]*\n/); if (m) { more = more.slice(m[0].length); gap = gap || '\n'; } }
+  for (let k = Math.min(600, head.length, more.length); k >= 6; k--) {
+    if (head.endsWith(more.slice(0, k))) return head + more.slice(k);
+  }
+  if (gap) return head + gap + more;
+  return head + (/[.!?…"”’*~)]$/.test(head) && !/^[\s.,!?…"”’*~)<]/.test(more) ? ' ' : '') + more;
+}
+
+const CONT = '[CONTINUE: The text inside <answer_so_far> is your own answer to the request above. It was cut off before it was finished. Write only what comes next, starting exactly at the point where it stops, even in the middle of a sentence or of code. Keep the same language, style, format and markup. Do not repeat anything already written, do not restart, and add no preface, note or new code fence. Carry the answer through to its end.]';
+
 /** fn 이 도는 동안, 본문에 tail 이 든 모델 요청만 스트리밍으로 바꿔 보낸다. info 에 받은 양과 끊김을 적는다 */
 async function withStream(tail, info, onText, fn) {
   const prev = window.fetch;
@@ -144,7 +166,7 @@ async function withStream(tail, info, onText, fn) {
       return res;
     }
     if (!res.body || !/event-stream/i.test(res.headers.get('content-type') || '')) return res;
-    info.err = ''; info.cut = '';
+    info.err = ''; info.cut = ''; info.stop = '';
     const o = await collect(res, st.kind, (x) => onText(x));
     if (init.signal && init.signal.aborted) throw new DOMException('The operation was aborted.', 'AbortError');
     if (o.cut) {
@@ -152,6 +174,9 @@ async function withStream(tail, info, onText, fn) {
       if (!o.text.trim()) { info.err = why; return new Response(JSON.stringify({ error: { message: why } }), { status: 424, headers: { 'Content-Type': 'application/json' } }); }
       info.cut = why;
     }
+    else info.stop = stopNote(o.finish);
+    info.lead = (o.text.match(/^\s*/) || [''])[0]; info.trail = (o.text.match(/\s*$/) || [''])[0];
+    if (o.finish === 'refusal' && o.text.trim()) o.finish = 'end_turn'; // 받은 글 뒤에 거절 안내가 붙어 이어쓰기를 망치지 않게
     return new Response(JSON.stringify(toJson(st.kind, o)), { status: 200, headers: { 'Content-Type': 'application/json' } });
   };
   window.fetch = mine;
@@ -328,45 +353,58 @@ export function activate(api) {
     return (id && S.get('conns', id)) || chatConn(chat);
   }
 
-  async function run(request, label, into) {
+  /** from 을 주면 그 버전의 글 뒤를 이어 써서 새 버전으로 넣는다 (원래 글은 그대로 남는다) */
+  async function run(request, label, into, from) {
     await ready;
     if (job) return toast('이미 돌리는 중이에요.', 'err');
     request = String(request || '').trim();
     if (!request) return toast('요청을 적어 주세요.', 'err');
     let built, preset;
     try { preset = presetFor(cur().chat); built = build(request, preset); } catch (e) { return toast(e.message, 'err'); }
+    if (from) built.user += `\n\n<answer_so_far>\n${from.text}\n</answer_so_far>\n\n${CONT}`;
     const ac = new AbortController();
-    job = { ac, label: label || cut(request, 24), kind: 'gen', itemId: into ? into.id : null };
+    job = { ac, label: label || cut(request, 24), kind: 'gen', itemId: into ? into.id : null, cont: !!from };
     setFail(null);
     const mineJob = job, info = {};
     paint();
     try {
       const temp = preset.params && preset.params.temperature;
       const conn = connFor(built.c.chat);
-      const text = await withStream(built.user, info, (o) => progress(mineJob, o), () => api.ai.quick(built.system, built.user, {
+      let text = await withStream(built.user, info, (o) => progress(mineJob, o), () => api.ai.quick(built.system, built.user, {
         maxTokens: maxOut(), signal: ac.signal,
         conn, temp: temp == null ? undefined : temp,
       }));
       if (!text) throw new Error('빈 응답이 왔어요.');
+      if (from) text = joinText(from.text, text, from.trail || info.lead || '');
+      const ver = { text, at: Date.now(), model: (conn && conn.model) || '', cut: info.cut || info.stop || undefined };
+      if (ver.cut && info.trail) ver.trail = info.trail;
       let it = into;
-      if (it) { it.vers.push({ text, at: Date.now(), model: (conn && conn.model) || '', cut: info.cut || undefined }); it.cur = it.vers.length - 1; }
+      if (it) { it.vers.push(ver); it.cur = it.vers.length - 1; }
       else {
         it = {
           id: uid(), chatId: built.c.chat.id, chatName: chatName(built.c.chat), charName: (built.c.char && built.c.char.name) || '',
-          label: label || '', req: request, preset: preset.name, vers: [{ text, at: Date.now(), model: (conn && conn.model) || '', cut: info.cut || undefined }], cur: 0, fav: false, at: Date.now(),
+          label: label || '', req: request, preset: preset.name, vers: [ver], cur: 0, fav: false, at: Date.now(),
         };
         items.unshift(it);
       }
       await saveItems();
       viewing = it.id; draft = '';
-      if (info.cut) toast('답변이 중간에 끊겨서 받은 데까지만 보관했어요.', 'err');
+      if (ver.cut) toast('답변이 중간에 끊겼어요. 결과의 “이어쓰기”로 뒤를 이어 쓸 수 있어요.', 'err');
       if (!ov || ov.hidden) {
         const id = it.id;
         toast(el('span', {}, `곁방: “${job.label}” 완성 `, el('button.dla-toastbtn', { type: 'button', onclick: () => { viewing = id; open('box'); } }, '보기')), 'ok');
       }
     } catch (e) {
-      if (e && e.name !== 'AbortError') failed(e, info, { kind: 'gen', label: mineJob.label, name: label || '', req: request, chatId: built.c.chat.id, itemId: into ? into.id : null });
+      if (e && e.name !== 'AbortError') failed(e, info, { kind: 'gen', label: mineJob.label, name: label || '', req: request, chatId: built.c.chat.id, itemId: into ? into.id : null, ver: from ? into.vers.indexOf(from) : null });
     } finally { job = null; paint(); }
+  }
+
+  function goOn(it, at) {
+    const from = it.vers[at == null ? it.cur : at];
+    if (!from) return toast('이어 쓸 글을 찾지 못했어요.', 'err');
+    const c = cur().chat;
+    if (!c || c.id !== it.chatId) return toast('이 결과를 만든 채팅방에서만 이어 쓸 수 있어요.', 'err');
+    run(it.req, it.label, it, from);
   }
 
   // ───────── 번역 (드림랜드 번역 설정·지시문·번역용 연결을 그대로 씀)
@@ -688,7 +726,7 @@ export function activate(api) {
     return el('section.dla-box', {}, el('div.dla-bar', {}, el('span', {}, title), el('span.dla-glyph', { 'aria-hidden': 'true' }, '✥')), el('div.dla-pad', {}, kids));
   }
 
-  const jobText = () => (job.kind === 'tr' ? '번역 중…' : `“${job.label}” ${job.think && !job.got ? '생각하는 중…' : '쓰는 중…'}`) + (job.got ? ` ${job.got.toLocaleString()}자` : '');
+  const jobText = () => (job.kind === 'tr' ? '번역 중…' : `“${job.label}” ${job.think && !job.got ? '생각하는 중…' : job.cont ? '이어 쓰는 중…' : '쓰는 중…'}`) + (job.got ? ` ${job.got.toLocaleString()}자` : '');
   function failBox() {
     if (!fail) return null;
     const f = fail, c = cur();
@@ -699,7 +737,7 @@ export function activate(api) {
       el('pre', {}, f.msg),
       el('div.dla-row', {},
         b('오류 복사', async () => { try { await navigator.clipboard.writeText(info); toast('복사했어요.', 'ok'); } catch (e) { toast('복사하지 못했어요.', 'err'); } }),
-        f.kind === 'gen' && !job && c.chat && c.chat.id === f.chatId ? b('다시 돌리기', () => run(f.req, f.name, items.find((x) => x.id === f.itemId))) : null,
+        f.kind === 'gen' && !job && c.chat && c.chat.id === f.chatId ? b(f.ver != null ? '다시 이어쓰기' : '다시 돌리기', () => { const it = items.find((x) => x.id === f.itemId); if (f.ver != null && it) goOn(it, f.ver); else run(f.req, f.name, it); }) : null,
         b('닫기', () => { setFail(null); paint(); })));
   }
   function statusBar() {
@@ -718,11 +756,12 @@ export function activate(api) {
     return box(it.label || cut(it.req, 28),
       el('div.dla-meta', {}, el('span', {}, [it.charName || it.chatName, when(ver.at), it.preset, ver.model].filter(Boolean).join(' · '))),
       el('details.dla-req', {}, el('summary', {}, '요청 보기'), el('pre', {}, it.req)),
-      ver.cut ? el('p.dla-hint', {}, `중간에 끊긴 답변이에요 (${ver.cut})`) : null,
       renderText(text, it.html),
+      ver.cut && !mine ? el('div.dla-cut', {}, el('span', {}, `여기서 끊겼어요 · ${ver.cut}`), b('이어쓰기', () => goOn(it), '.dla-main')) : null,
       mine ? statusBar() : null,
       el('div.dla-row.dla-acts', {},
         nav,
+        ver.cut ? null : b('이어쓰기', () => goOn(it)),
         b('다시 돌리기', () => { if (cur().chat && cur().chat.id === it.chatId) run(it.req, it.label, it); else toast('이 결과를 만든 채팅방에서만 다시 돌릴 수 있어요.', 'err'); }),
         mine && job.kind === 'tr' ? el('button.dla-btn', { type: 'button', disabled: true }, '번역 중…') : b(ver.tr ? (ver.showTr ? '원문' : '번역') : '번역', () => translate(it)),
         ver.tr ? b('재번역', () => { delete ver.tr; translate(it); }) : null,
@@ -849,6 +888,8 @@ export function activate(api) {
 .dla-main:active{background:var(--dla-ink);opacity:.85}
 .dla-spin{font-size:13px;flex:1;color:var(--dla-ink)}
 .dla-status{border:1px dashed var(--dla-ink);background:var(--dla-soft);padding:8px 10px}
+.dla-cut{display:flex;flex-wrap:wrap;align-items:center;gap:8px;border-top:1px dashed var(--dla-ink);margin-top:10px;padding-top:10px;font-size:13px;color:var(--dla-fg)}
+.dla-cut span{flex:1;min-width:12em}
 .dla-fail{border:1px solid #c0392b;background:var(--dla-card);color:var(--dla-fg);padding:10px;margin-bottom:10px;font-size:13px}
 .dla-fail pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:6px 0;font:inherit;user-select:text;-webkit-user-select:text}
 .dla-dot{width:8px;height:8px;background:var(--dla-ink);animation:dla-pulse 1s steps(2) infinite}
