@@ -5,7 +5,7 @@
 export const manifest = {
   id: 'dl-aside',
   name: '곁방',
-  version: '0.8.0',
+  version: '0.8.1',
   author: 'romantic-lamb',
   description: 'OOC·QR 요청을 본편 채팅 밖에서 따로 돌리고 결과를 보관해요. 골라 둔 QR은 본편에서 눌러도 곁방으로 빠져요. RP 프리셋 선택, HTML 결과, 번역 지원. /aside 로 열어요.',
 };
@@ -238,6 +238,22 @@ function splitText(text, soft = 5000, hard = 8000) {
   // 마지막 조각이 너무 짧으면 앞에 붙인다
   if (out.length > 1 && out[out.length - 1].t.length < 800) { const z = out.pop(), y = out[out.length - 1]; y.t += y.sep + z.t; y.sep = ''; }
   return out;
+}
+
+/** 이어 쓴 글이면, 앞부분을 이미 번역해 둔 버전을 찾아 그 번역을 그대로 쓴다 → { n: 원문에서 건너뛸 길이, t: 그 번역 } */
+function trHead(vers, ver) {
+  let best = null;
+  for (const v of vers) if (v !== ver && v.tr && v.text.length < ver.text.length && ver.text.startsWith(v.text) && (!best || v.text.length > best.text.length)) best = v;
+  if (!best) return null;
+  const src = best.text;
+  // 코드 블록이나 HTML 한가운데서 끊긴 글은 나눠 번역하면 깨질 수 있다
+  if ((src.match(/^\s*(```|~~~)/gm) || []).length % 2 || /<(!doctype|html|body|style|script)\b/i.test(src)) return null;
+  if (!isOpen(src) && /^\s*\n/.test(ver.text.slice(src.length))) return { n: src.length, t: best.tr };
+  // 문단 중간에서 이어졌으면 걸친 문단은 통째로 다시 번역한다 (앞뒤 번역의 문단 수가 맞을 때만)
+  const at = src.lastIndexOf('\n\n'), to = best.tr.lastIndexOf('\n\n');
+  const count = (t) => t.trim().split(/\n\s*\n/).length;
+  if (at > 0 && to > 0 && count(src) === count(best.tr)) return { n: at + 2, t: best.tr.slice(0, to) };
+  return isOpen(src) ? null : { n: src.length, t: best.tr };
 }
 
 export function activate(api) {
@@ -499,7 +515,8 @@ export function activate(api) {
     const parts = t.split(/\{\{(?:prompt|text)\}\}/);
     return had ? parts.join(v.text) : `${t}\n\n<text>\n${v.text}\n</text>`;
   }
-  async function translate(it) {
+  /** full = 앞부분 번역을 물려받지 않고 처음부터 */
+  async function translate(it, full) {
     const ver = it.vers[it.cur];
     if (ver.tr) { ver.showTr = !ver.showTr; await saveItems(); return paint(); }
     if (job) return toast('다른 작업이 끝난 뒤에 해 주세요.', 'err');
@@ -516,7 +533,9 @@ export function activate(api) {
     setFail(null);
     const mineJob = job;
     let info = {};
-    const parts = splitText(ver.text), done = Array.isArray(ver.trPart) && ver.trPart.length < parts.length ? ver.trPart.slice() : [];
+    const head = ver.trPart ? ver.trFrom || null : full ? null : trHead(it.vers, ver);
+    const rest = head ? ver.text.slice(head.n) : ver.text;
+    const parts = splitText(rest), done = Array.isArray(ver.trPart) && ver.trPart.length < parts.length ? ver.trPart.slice() : [];
     const ask = (prompt, base) => {
       info = {};
       return withStream(prompt, info, (o) => progress(mineJob, o, base), () => api.ai.quick(TR_SYSTEM, prompt, {
@@ -525,7 +544,8 @@ export function activate(api) {
     };
     /** 한 조각 번역. 최대 토큰이나 연결 문제로 끊기면 멈춘 자리부터 이어 받는다 */
     const one = async (src, base) => {
-      const before = done.length ? `[CONTEXT: The text below is one part of a longer text. The translation of the part just before it ends like this. Keep names, forms of address and tone consistent with it, and do not output it.]\n<previous_translation>\n${done[done.length - 1].slice(-600)}\n</previous_translation>\n\n` : '';
+      const last = done.length ? done[done.length - 1] : head ? head.t : '';
+      const before = last ? `[CONTEXT: The text below is one part of a longer text. The translation of the part just before it ends like this. Keep names, forms of address and tone consistent with it, and do not output it.]\n<previous_translation>\n${last.slice(-600)}\n</previous_translation>\n\n` : '';
       const prompt = before + fill(src);
       let out = (await ask(prompt, base)) || '';
       for (let n = 0; info.cut || info.stop; n++) {
@@ -544,13 +564,15 @@ export function activate(api) {
     };
     try {
       while (done.length < parts.length) {
-        job.step = parts.length > 1 ? `${done.length + 1}/${parts.length}` : '';
+        job.step = [head ? '이어 쓴 부분' : '', parts.length > 1 ? `${done.length + 1}/${parts.length}` : ''].filter(Boolean).join(' ');
         paint();
         done.push(await one(parts[done.length].t, done.join('').length));
-        if (done.length < parts.length) { ver.trPart = done.slice(); await saveItems(); }
+        if (done.length < parts.length) { ver.trPart = done.slice(); ver.trFrom = head || undefined; await saveItems(); }
       }
-      ver.tr = done.map((t, i) => t + parts[i].sep).join('').trim(); ver.showTr = true;
-      delete ver.trPart;
+      const body = done.map((t, i) => t + parts[i].sep).join('').trim();
+      const gap = head ? (ver.text.slice(0, head.n).match(/\s*$/)[0] + rest.match(/^\s*/)[0]) || ' ' : '';
+      ver.tr = head ? head.t.trimEnd() + gap + body : body; ver.showTr = true;
+      delete ver.trPart; delete ver.trFrom;
       await saveItems();
     } catch (e) {
       if (e && e.name !== 'AbortError') failed(e, info, { kind: 'tr', label: it.label || cut(it.req, 24), itemId: it.id });
@@ -872,7 +894,7 @@ export function activate(api) {
         ver.cut ? null : b('이어쓰기', () => askGoOn(it)),
         b('다시 돌리기', () => { if (cur().chat && cur().chat.id === it.chatId) run(it.req, it.label, it); else toast('이 결과를 만든 채팅방에서만 다시 돌릴 수 있어요.', 'err'); }),
         mine && job.kind === 'tr' ? el('button.dla-btn', { type: 'button', disabled: true }, '번역 중…') : b(ver.tr ? (ver.showTr ? '원문' : '번역') : ver.trPart ? '번역 이어하기' : '번역', () => translate(it)),
-        ver.tr ? b('재번역', () => { if (job) return toast('다른 작업이 끝난 뒤에 해 주세요.', 'err'); delete ver.tr; delete ver.trPart; translate(it); }) : null,
+        ver.tr ? b('재번역', () => { if (job) return toast('다른 작업이 끝난 뒤에 해 주세요.', 'err'); delete ver.tr; delete ver.trPart; delete ver.trFrom; translate(it, true); }) : null,
         b(it.html ? '글로 보기' : 'HTML로 보기', () => { it.html = !it.html; saveItems(); paint(); }),
         b('복사', async () => { try { await navigator.clipboard.writeText(text); toast('복사했어요.', 'ok'); } catch (e) { toast('복사하지 못했어요.', 'err'); } }),
         b(it.fav ? '★' : '☆', () => { it.fav = !it.fav; saveItems(); paint(); }),
