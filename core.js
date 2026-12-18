@@ -5,7 +5,7 @@
 export const manifest = {
   id: 'dl-aside',
   name: '곁방',
-  version: '0.6.3',
+  version: '0.7.0',
   author: 'romantic-lamb',
   description: 'OOC·QR 요청을 본편 채팅 밖에서 따로 돌리고 결과를 보관해요. 골라 둔 QR은 본편에서 눌러도 곁방으로 빠져요. RP 프리셋 선택, HTML 결과, 번역 지원. /aside 로 열어요.',
 };
@@ -214,6 +214,30 @@ async function withStream(tail, info, onText, fn) {
   try { return await fn(); } finally { on = false; if (window.fetch === mine) window.fetch = prev; }
 }
 
+const TR_CONT = '[CONTINUE: <translation_so_far> is your translation of the text above up to the point where it was cut off. Write only the rest of the translation, starting exactly where it stops. Do not repeat anything and add no note or new code fence.]';
+
+/** 긴 글을 번역하기 좋게 나눈다: 문단 사이에서만, 코드 블록이나 HTML 덩어리 안에서는 나누지 않는다 → [{ t, sep }] */
+function splitText(text, soft = 5000, hard = 8000) {
+  text = String(text).trim();
+  if (text.length <= hard) return [{ t: text, sep: '' }];
+  const out = [];
+  let buf = [], size = 0, fence = '', depth = 0;
+  const push = (sep) => { const t = buf.join('\n').trim(); if (t) out.push({ t, sep }); buf = []; size = 0; };
+  for (const l of text.split('\n')) {
+    const m = l.match(/^\s*(```+|~~~+)(.*)$/);
+    if (m && !fence) fence = m[1];
+    else if (m && m[1][0] === fence[0] && m[1].length >= fence.length && !m[2].trim()) fence = '';
+    else if (!fence) depth = Math.max(0, depth + (l.match(/<(div|table|style|script|section|details|svg|html|ul|ol)\b/gi) || []).length - (l.match(/<\/(div|table|style|script|section|details|svg|html|ul|ol)\s*>/gi) || []).length);
+    buf.push(l); size += l.length + 1;
+    if (fence || depth) continue;
+    if (!l.trim() && size >= soft) push('\n\n'); else if (size >= hard) push('\n');
+  }
+  push('');
+  // 마지막 조각이 너무 짧으면 앞에 붙인다
+  if (out.length > 1 && out[out.length - 1].t.length < 800) { const z = out.pop(), y = out[out.length - 1]; y.t += y.sep + z.t; y.sep = ''; }
+  return out;
+}
+
 export function activate(api) {
   const S = api.data;
   let opt = { ...DEF_OPT };
@@ -238,9 +262,9 @@ export function activate(api) {
     toast((f.kind === 'tr' ? '번역 실패: ' : '실패: ') + msg, 'err');
   }
   /** 받는 중인 글자 수를 상태 줄에만 고쳐 쓴다 */
-  function progress(j, o) {
+  function progress(j, o, base) {
     if (job !== j) return;
-    j.got = o.text.length; j.think = !!o.think;
+    j.got = (base || 0) + o.text.length; j.think = !!o.think;
     if (ov) for (const n of ov.querySelectorAll('.dla-spin')) n.textContent = jobText();
   }
 
@@ -461,25 +485,49 @@ export function activate(api) {
     const list = tc.presets || [];
     const tp = list.find((p) => p.id === tc.preset) || list[0];
     const tpl = (tp && tp.content) || (tc.prompt ? `${tc.prompt}\n\n<text>\n{{prompt}}\n</text>` : TR_FALLBACK);
-    const prompt = fillTr(tpl, { language: tc.lang || '한국어', text: ver.text, user: (c.persona && c.persona.name) || '', char: it.charName || '' });
+    const fill = (text) => fillTr(tpl, { language: tc.lang || '한국어', text, user: (c.persona && c.persona.name) || '', char: it.charName || '' });
     let conn = null;
     try { conn = S.helperConn('translate', c.chat); } catch (e) { conn = null; }
     const ac = new AbortController();
     job = { ac, label: '번역', kind: 'tr', itemId: it.id };
     setFail(null);
-    const mineJob = job, info = {};
-    paint();
-    try {
-      let out = await withStream(prompt, info, (o) => progress(mineJob, o), () => api.ai.quick(TR_SYSTEM, prompt, {
+    const mineJob = job;
+    let info = {};
+    const parts = splitText(ver.text), done = Array.isArray(ver.trPart) && ver.trPart.length < parts.length ? ver.trPart.slice() : [];
+    const ask = (prompt, base) => {
+      info = {};
+      return withStream(prompt, info, (o) => progress(mineJob, o, base), () => api.ai.quick(TR_SYSTEM, prompt, {
         maxTokens: Math.min(200000, Math.max(256, Number(tc.maxTokens) || 20000)), signal: ac.signal, conn: conn || undefined, temp: 0.3, lowThink: true,
       }));
-      if (info.cut) throw new Error('번역이 중간에 끊겼어요: ' + info.cut);
+    };
+    /** 한 조각 번역. 최대 토큰이나 연결 문제로 끊기면 멈춘 자리부터 이어 받는다 */
+    const one = async (src, base) => {
+      const before = done.length ? `[CONTEXT: The text below is one part of a longer text. The translation of the part just before it ends like this. Keep names, forms of address and tone consistent with it, and do not output it.]\n<previous_translation>\n${done[done.length - 1].slice(-600)}\n</previous_translation>\n\n` : '';
+      const prompt = before + fill(src);
+      let out = (await ask(prompt, base)) || '';
+      for (let n = 0; info.cut || info.stop; n++) {
+        if (info.stop && !/^최대 토큰/.test(info.stop)) throw new Error('번역이 중간에 멈췄어요: ' + info.stop);
+        if (n >= 5) throw new Error('번역이 자꾸 끊겨요: ' + (info.cut || info.stop));
+        const gap = info.trail || '';
+        const more = (await ask(`${prompt}\n\n<translation_so_far>\n${out}\n</translation_so_far>\n\n${TR_CONT}`, base + out.length)) || '';
+        out = joinText(out, more, gap || info.lead || '');
+      }
       if (!tp || tp.filter !== false) { // 통째로 코드 펜스에 싸여 오면 벗긴다
-        const m = out.match(/^```[\w-]*\n([\s\S]*?)\n```$/);
-        if (m && !ver.text.trim().startsWith('```')) out = m[1];
+        const m = out.trim().match(/^```[\w-]*\n([\s\S]*?)\n```$/);
+        if (m && !src.startsWith('```')) out = m[1];
       }
       if (!out.trim()) throw new Error('빈 번역이 왔어요.');
-      ver.tr = out.trim(); ver.showTr = true;
+      return out.trim();
+    };
+    try {
+      while (done.length < parts.length) {
+        job.step = parts.length > 1 ? `${done.length + 1}/${parts.length}` : '';
+        paint();
+        done.push(await one(parts[done.length].t, done.join('').length));
+        if (done.length < parts.length) { ver.trPart = done.slice(); await saveItems(); }
+      }
+      ver.tr = done.map((t, i) => t + parts[i].sep).join('').trim(); ver.showTr = true;
+      delete ver.trPart;
       await saveItems();
     } catch (e) {
       if (e && e.name !== 'AbortError') failed(e, info, { kind: 'tr', label: it.label || cut(it.req, 24), itemId: it.id });
@@ -761,7 +809,7 @@ export function activate(api) {
     return el('section.dla-box', {}, el('div.dla-bar', {}, el('span', {}, title), el('span.dla-glyph', { 'aria-hidden': 'true' }, '✥')), el('div.dla-pad', {}, kids));
   }
 
-  const jobText = () => (job.kind === 'tr' ? '번역 중…' : `“${job.label}” ${job.think && !job.got ? '생각하는 중…' : job.cont ? '이어 쓰는 중…' : '쓰는 중…'}`) + (job.got ? ` ${job.got.toLocaleString()}자` : '');
+  const jobText = () => (job.kind === 'tr' ? `번역 중…${job.step ? ` (${job.step})` : ''}` : `“${job.label}” ${job.think && !job.got ? '생각하는 중…' : job.cont ? '이어 쓰는 중…' : '쓰는 중…'}`) + (job.got ? ` ${job.got.toLocaleString()}자` : '');
   function failBox() {
     if (!fail) return null;
     const f = fail, c = cur();
@@ -798,8 +846,8 @@ export function activate(api) {
         nav,
         ver.cut ? null : b('이어쓰기', () => goOn(it)),
         b('다시 돌리기', () => { if (cur().chat && cur().chat.id === it.chatId) run(it.req, it.label, it); else toast('이 결과를 만든 채팅방에서만 다시 돌릴 수 있어요.', 'err'); }),
-        mine && job.kind === 'tr' ? el('button.dla-btn', { type: 'button', disabled: true }, '번역 중…') : b(ver.tr ? (ver.showTr ? '원문' : '번역') : '번역', () => translate(it)),
-        ver.tr ? b('재번역', () => { delete ver.tr; translate(it); }) : null,
+        mine && job.kind === 'tr' ? el('button.dla-btn', { type: 'button', disabled: true }, '번역 중…') : b(ver.tr ? (ver.showTr ? '원문' : '번역') : ver.trPart ? '번역 이어하기' : '번역', () => translate(it)),
+        ver.tr ? b('재번역', () => { if (job) return toast('다른 작업이 끝난 뒤에 해 주세요.', 'err'); delete ver.tr; delete ver.trPart; translate(it); }) : null,
         b(it.html ? '글로 보기' : 'HTML로 보기', () => { it.html = !it.html; saveItems(); paint(); }),
         b('복사', async () => { try { await navigator.clipboard.writeText(text); toast('복사했어요.', 'ok'); } catch (e) { toast('복사하지 못했어요.', 'err'); } }),
         b(it.fav ? '★' : '☆', () => { it.fav = !it.fav; saveItems(); paint(); }),
