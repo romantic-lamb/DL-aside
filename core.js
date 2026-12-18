@@ -5,7 +5,7 @@
 export const manifest = {
   id: 'dl-aside',
   name: '곁방',
-  version: '0.7.0',
+  version: '0.8.0',
   author: 'romantic-lamb',
   description: 'OOC·QR 요청을 본편 채팅 밖에서 따로 돌리고 결과를 보관해요. 골라 둔 QR은 본편에서 눌러도 곁방으로 빠져요. RP 프리셋 선택, HTML 결과, 번역 지원. /aside 로 열어요.',
 };
@@ -167,6 +167,8 @@ function unfence(text) {
 
 const CONT = '[CONTINUE: The text inside <answer_so_far> is your own answer to the request above. It was cut off before it was finished. Write only what comes next, starting exactly at the point where it stops, even in the middle of a sentence or of code. Keep the same language, style, format and markup. Do not repeat anything already written, do not restart, and add no preface, note or new code fence. Keep the same pace and level of detail as before: do not summarize or rush to wrap up because the text so far is already long.]';
 // 문장이 끝난 자리에서 이어 쓸 때: 끝난 것처럼 보여도 이야기가 덜 끝났을 수 있다
+// 이어쓰기에 사용자가 적은 지침·전개. 앞의 이어쓰기 지시보다 뒤에 두어 더 무겁게 읽히게 한다
+const dirNote = (dir) => `\n\n<direction>\n${dir}\n</direction>\n\n[DIRECTION: <direction> is what the reader wants from this next part: plot developments, instructions, or both. Follow it. Work plot developments into the text naturally from the point where it stops, and write them out in full rather than mentioning them in passing. Where it conflicts with the original request or with the instructions above about what to write next, <direction> wins. Do not quote it or comment on it.]`;
 const MORE = '[CONTINUE: The text inside <answer_so_far> is what you have written so far in answer to the request above. It is NOT complete, even if its last lines read like an ending. Check the request: if anything it asks for has not been written yet, or the story has not reached its conclusion, write that next. Otherwise carry on with new scenes, events and dialogue, or new sections, as fits the kind of answer. Follow on directly from the last line. Make this part as long and as detailed as a full answer of its own, at the same pace as before; do not let the length already written shorten it. Keep the same language, style, format and markup. Do not repeat, summarize or restart what is already written, do not skip ahead or rush to wrap up, and add no preface or note.]';
 /** 문장 중간에서 끝났나 (끊김 표시가 없던 예전 답변도 알아본다) */
 const isOpen = (t) => !/[.!?。！？…~”’"'」』）)\]}>*`]\s*$/.test(t);
@@ -409,7 +411,7 @@ export function activate(api) {
   }
 
   /** from 을 주면 그 버전의 글 뒤를 이어 써서 새 버전으로 넣는다 (원래 글은 그대로 남는다) */
-  async function run(request, label, into, from) {
+  async function run(request, label, into, from, dir) {
     await ready;
     if (job) return toast('이미 돌리는 중이에요.', 'err');
     request = String(request || '').trim();
@@ -417,7 +419,7 @@ export function activate(api) {
     let built, preset;
     try { preset = presetFor(cur().chat); built = build(request, preset); } catch (e) { return toast(e.message, 'err'); }
     const unfinished = !!from && (!!from.cut || isOpen(from.text));
-    if (from) built.user += `\n\n<answer_so_far>\n${from.text}\n</answer_so_far>\n\n${unfinished ? CONT : MORE}`;
+    if (from) built.user += `\n\n<answer_so_far>\n${from.text}\n</answer_so_far>\n\n${unfinished ? CONT : MORE}${dir ? dirNote(dir) : ''}`;
     const ac = new AbortController();
     job = { ac, label: label || cut(request, 24), kind: 'gen', itemId: into ? into.id : null, cont: !!from };
     setFail(null);
@@ -436,6 +438,8 @@ export function activate(api) {
       const ver = { text, at: Date.now(), model: (conn && conn.model) || '', cut: info.cut || info.stop || undefined };
       if (ver.cut && info.trail) ver.trail = info.trail;
       if (added) ver.added = added;
+      if (from && dir) ver.dir = dir;
+      if (from) contBox = null;
       let it = into;
       if (it) { it.vers.push(ver); it.cur = it.vers.length - 1; }
       else {
@@ -453,16 +457,35 @@ export function activate(api) {
         toast(el('span', {}, `곁방: “${job.label}” 완성 `, el('button.dla-toastbtn', { type: 'button', onclick: () => { viewing = id; open('box'); } }, '보기')), 'ok');
       }
     } catch (e) {
-      if (e && e.name !== 'AbortError') failed(e, info, { kind: 'gen', label: mineJob.label, name: label || '', req: request, chatId: built.c.chat.id, itemId: into ? into.id : null, ver: from ? into.vers.indexOf(from) : null });
+      if (e && e.name !== 'AbortError') failed(e, info, { kind: 'gen', label: mineJob.label, name: label || '', req: request, chatId: built.c.chat.id, itemId: into ? into.id : null, ver: from ? into.vers.indexOf(from) : null, dir: dir || '' });
     } finally { job = null; paint(); }
   }
 
-  function goOn(it, at) {
+  function goOn(it, at, dir) {
     const from = it.vers[at == null ? it.cur : at];
     if (!from) return toast('이어 쓸 글을 찾지 못했어요.', 'err');
     const c = cur().chat;
     if (!c || c.id !== it.chatId) return toast('이 결과를 만든 채팅방에서만 이어 쓸 수 있어요.', 'err');
-    run(it.req, it.label, it, from);
+    run(it.req, it.label, it, from, String(dir || '').trim());
+  }
+
+  /** 이어쓰기 칸: 지침이나 보고 싶은 전개를 적는다 (비워도 된다) */
+  let contBox = null; // { id, ver, text }
+  function askGoOn(it) {
+    const ver = it.vers[it.cur];
+    // 지침대로 쓰다가 끊긴 글이면 그 지침을 다시 채워 둔다
+    if (!contBox || contBox.ver !== ver) contBox = { id: it.id, ver, text: (ver.cut && ver.dir) || '' };
+    paint();
+    const t = ov && ov.querySelector('.dla-cont textarea');
+    if (t) { t.focus({ preventScroll: true }); t.scrollIntoView({ block: 'center' }); }
+  }
+  function contForm(it, ver) {
+    if (!contBox || contBox.ver !== ver || (job && job.itemId === it.id)) return null;
+    const ta = el('textarea.dla-in.dla-ta', { rows: '4', 'aria-label': '이어쓰기 지침', placeholder: '보고 싶은 전개나 지침 (비워 두면 그냥 이어 써요)\n예: 다음 날 아침 들키는 장면, 대화 위주로', oninput: () => { contBox.text = ta.value; } });
+    ta.value = contBox.text;
+    return el('div.dla-cont', {}, ta, el('div.dla-row', {},
+      el('button.dla-btn.dla-main', { type: 'button', onclick: () => goOn(it, it.vers.indexOf(ver), ta.value) }, '이어서 쓰기'),
+      el('button.dla-btn', { type: 'button', onclick: () => { contBox = null; paint(); } }, '취소')));
   }
 
   // ───────── 번역 (드림랜드 번역 설정·지시문·번역용 연결을 그대로 씀)
@@ -820,7 +843,7 @@ export function activate(api) {
       el('pre', {}, f.msg),
       el('div.dla-row', {},
         b('오류 복사', async () => { try { await navigator.clipboard.writeText(info); toast('복사했어요.', 'ok'); } catch (e) { toast('복사하지 못했어요.', 'err'); } }),
-        f.kind === 'gen' && !job && c.chat && c.chat.id === f.chatId ? b(f.ver != null ? '다시 이어쓰기' : '다시 돌리기', () => { const it = items.find((x) => x.id === f.itemId); if (f.ver != null && it) goOn(it, f.ver); else run(f.req, f.name, it); }) : null,
+        f.kind === 'gen' && !job && c.chat && c.chat.id === f.chatId ? b(f.ver != null ? '다시 이어쓰기' : '다시 돌리기', () => { const it = items.find((x) => x.id === f.itemId); if (f.ver != null && it) goOn(it, f.ver, f.dir); else run(f.req, f.name, it); }) : null,
         b('닫기', () => { setFail(null); paint(); })));
   }
   function statusBar() {
@@ -839,12 +862,14 @@ export function activate(api) {
     return box(it.label || cut(it.req, 28),
       el('div.dla-meta', {}, el('span', {}, [it.charName || it.chatName, when(ver.at), it.preset, ver.model, `${ver.text.length.toLocaleString()}자${ver.added ? ` (이어 쓴 분량 ${ver.added.toLocaleString()}자)` : ''}`].filter(Boolean).join(' · '))),
       el('details.dla-req', {}, el('summary', {}, '요청 보기'), el('pre', {}, it.req)),
+      ver.dir ? el('details.dla-req', {}, el('summary', {}, '이어쓰기 지침 보기'), el('pre', {}, ver.dir)) : null,
       renderText(text, it.html),
-      ver.cut && !mine ? el('div.dla-cut', {}, el('span', {}, `여기서 끊겼어요 · ${ver.cut}`), b('이어쓰기', () => goOn(it), '.dla-main')) : null,
+      ver.cut && !mine ? el('div.dla-cut', {}, el('span', {}, `여기서 끊겼어요 · ${ver.cut}`), contBox && contBox.ver === ver ? null : b('이어쓰기', () => askGoOn(it), '.dla-main')) : null,
+      contForm(it, ver),
       mine ? statusBar() : null,
       el('div.dla-row.dla-acts', {},
         nav,
-        ver.cut ? null : b('이어쓰기', () => goOn(it)),
+        ver.cut ? null : b('이어쓰기', () => askGoOn(it)),
         b('다시 돌리기', () => { if (cur().chat && cur().chat.id === it.chatId) run(it.req, it.label, it); else toast('이 결과를 만든 채팅방에서만 다시 돌릴 수 있어요.', 'err'); }),
         mine && job.kind === 'tr' ? el('button.dla-btn', { type: 'button', disabled: true }, '번역 중…') : b(ver.tr ? (ver.showTr ? '원문' : '번역') : ver.trPart ? '번역 이어하기' : '번역', () => translate(it)),
         ver.tr ? b('재번역', () => { if (job) return toast('다른 작업이 끝난 뒤에 해 주세요.', 'err'); delete ver.tr; delete ver.trPart; translate(it); }) : null,
@@ -972,6 +997,8 @@ export function activate(api) {
 .dla-spin{font-size:13px;flex:1;color:var(--dla-ink)}
 .dla-status{border:1px dashed var(--dla-ink);background:var(--dla-soft);padding:8px 10px}
 .dla-cut{display:flex;flex-wrap:wrap;align-items:center;gap:8px;border-top:1px dashed var(--dla-ink);margin-top:10px;padding-top:10px;font-size:13px;color:var(--dla-fg)}
+.dla-cont{margin-top:10px}
+.dla-cont .dla-ta{width:100%;box-sizing:border-box;margin-bottom:8px}
 .dla-cut span{flex:1;min-width:12em}
 .dla-fail{border:1px solid #c0392b;background:var(--dla-card);color:var(--dla-fg);padding:10px;margin-bottom:10px;font-size:13px}
 .dla-fail pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:6px 0;font:inherit;user-select:text;-webkit-user-select:text}
